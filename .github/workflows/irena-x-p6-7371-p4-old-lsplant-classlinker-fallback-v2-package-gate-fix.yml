@@ -555,6 +555,55 @@ jobs:
               lsplant/src/main/jni/art/runtime/class_linker.hpp
           } > ../P6_CLASSLINKER_FALLBACK.patch
 
+      - name: Apply JIT GarbageCollectCache DoCollection fallback
+        id: jitpatch
+        if: steps.classlinker.outcome == 'success'
+        working-directory: LSP-IrenaX
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          jp = Path("external/lsplant/lsplant/src/main/jni/art/runtime/jit/jit_code_cache.hpp")
+          s = jp.read_text()
+
+          old_gate = "if (!HookSyms(handler, GarbageCollectCache)) [[unlikely]] {"
+          new_gate = "if (!HookSyms(handler, GarbageCollectCache, DoCollection)) [[unlikely]] {"
+          if s.count(old_gate) != 1:
+              raise SystemExit(f"jit gate count: {s.count(old_gate)}")
+          s = s.replace(old_gate, new_gate, 1)
+
+          anchor = "public:\n    static bool Init(const HookHandler &handler) {"
+          if s.count(anchor) != 1:
+              raise SystemExit(f"jit anchor count: {s.count(anchor)}")
+          stub = (
+              "    CREATE_MEM_HOOK_STUB_ENTRY(\"_ZN3art3jit12JitCodeCache12DoCollectionEPNS_6ThreadE\", void,\n"
+              "                               DoCollection, (JitCodeCache *thiz, Thread *self), {\n"
+              "        auto movements = GetJitMovements();\n"
+              "        for (auto [target, backup] : movements) {\n"
+              "            MoveObsoleteMethod(thiz, target, backup);\n"
+              "        }\n"
+              "        backup(thiz, self);\n"
+              "    });\n\n"
+          )
+          s = s.replace(anchor, stub + anchor, 1)
+
+          if "GarbageCollectCache, DoCollection" not in s or "JitCodeCache12DoCollection" not in s:
+              raise SystemExit("jit markers missing")
+
+          jp.write_text(s)
+          PY
+
+          git -C external/lsplant diff --check
+          mapfile -t lsplant_changed < <(git -C external/lsplant diff --name-only | sort)
+          printf '%s\n' "${lsplant_changed[@]}"
+          test "${#lsplant_changed[@]}" -eq 2
+          test "${lsplant_changed[0]}" = "lsplant/src/main/jni/art/runtime/class_linker.hpp"
+          test "${lsplant_changed[1]}" = "lsplant/src/main/jni/art/runtime/jit/jit_code_cache.hpp"
+          git -C external/lsplant diff -- \
+            lsplant/src/main/jni/art/runtime/jit/jit_code_cache.hpp > ../P7_JIT_DOCOLLECTION.patch
+
       - name: Build P6 candidate
         id: p6build
         if: steps.classlinker.outcome == 'success'
