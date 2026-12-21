@@ -72,9 +72,15 @@ class TokenTests(unittest.TestCase):
         raw = 'foo=1; new_bbs_serviceToken=THE_TOKEN; versionCode=500411;'
         self.assertEqual(app.clean_token(raw), 'THE_TOKEN')
 
-    def test_clean_token_from_pair(self):
+    def test_clean_token_from_named_pair(self):
         self.assertEqual(app.clean_token('new_bbs_serviceToken=ABC'), 'ABC')
-        self.assertEqual(app.clean_token('someCookie=XYZ'), 'XYZ')
+
+    def test_clean_token_preserves_equals_in_value(self):
+        # Tokens may contain '=' (base64 padding). It must never be split off.
+        self.assertEqual(app.clean_token('AbC12='), 'AbC12=')
+        self.assertEqual(app.clean_token('a+b/c=='), 'a+b/c==')
+        self.assertEqual(app.clean_token('new_bbs_serviceToken=ABC=; versionCode=1'), 'ABC=')
+        self.assertEqual(app.clean_token('"x1y2=z3="'), 'x1y2=z3=')
 
 
 class DeadlineTests(unittest.TestCase):

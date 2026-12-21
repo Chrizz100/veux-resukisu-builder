@@ -313,17 +313,20 @@ def valid_token(value):
 
 
 def clean_token(value):
-    """Accept a raw cookie value or a full cookie string and return the token."""
+    """Accept a raw cookie value or a full cookie string and return the token.
+
+    The token itself may contain '=' (e.g. base64 padding), so we must NEVER
+    split on a bare '='. We only extract a value when the canonical cookie name
+    is present; otherwise the input is taken verbatim (quotes and a trailing
+    attribute after ';' removed).
+    """
     if not isinstance(value, str):
         return ''
-    value = value.strip().strip('"').strip("'").strip()
-    # If the user pasted the whole cookie header or a key=value pair.
+    value = value.strip()
     match = re.search(r'new_bbs_serviceToken\s*=\s*([^;]+)', value)
     if match:
-        value = match.group(1).strip()
-    # A single key=value without the canonical name.
-    elif '=' in value and ' ' not in value and value.count('=') == 1:
-        value = value.split('=', 1)[1].strip()
+        value = match.group(1)
+    value = value.strip().strip('"').strip("'").strip()
     return value.split(';', 1)[0].strip()
 
 
@@ -1277,6 +1280,9 @@ def main(argv=None):
     if not valid_token(token):
         print(f'{palette.red}{render(text("token_invalid"))}{palette.reset}')
         return 2
+    if args.verbose:
+        preview = (token[:3] + '…' + token[-3:]) if len(token) > 8 else '…'
+        emit('diagnostic', {'operation': 'token', 'length': len(token), 'preview': preview})
 
     # Instanz-Sperre + Buch
     lock = InstanceLock(state_directory() / 'instance.lock')
