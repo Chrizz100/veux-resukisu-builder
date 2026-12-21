@@ -150,6 +150,7 @@ CATALOG = {
         'token_invalid': 'Der Token ist leer oder ungültig. Siehe README, wie man ihn auf Android bekommt.',
         'token_from_file': 'Token aus Datei geladen: {path}',
         'token_decoded': 'Token war URL-kodiert und wurde dekodiert (z. B. %3D -> =).',
+        'token_encoded_hint': 'Token enthält %-Zeichen (URL-kodiert) – wird unverändert gesendet. Mit --decode umschaltbar, falls nötig.',
         'syncing': 'Synchronisiere die Zeit über mehrere NTP-Server…',
         'synced': 'Zeit synchronisiert.',
         'checking': 'Prüfe Kontostatus…',
@@ -237,6 +238,7 @@ CATALOG = {
         'token_invalid': 'The token is empty or invalid. See the README for how to get it on Android.',
         'token_from_file': 'Token loaded from file: {path}',
         'token_decoded': 'Token was URL-encoded and has been decoded (e.g. %3D -> =).',
+        'token_encoded_hint': 'Token contains % (URL-encoded) – sent verbatim. Use --decode to switch if needed.',
         'syncing': 'Synchronizing time across several NTP servers…',
         'synced': 'Time synchronized.',
         'checking': 'Checking account status…',
@@ -816,6 +818,8 @@ class MiClient:
             if isinstance(payload, dict):
                 if type(payload.get('code')) is int:
                     diagnostic['code'] = payload['code']
+                if isinstance(payload.get('msg'), str) and payload['msg']:
+                    diagnostic['msg'] = payload['msg'][:120]
                 data = payload.get('data')
                 if isinstance(data, dict):
                     for key in ('is_pass', 'button_state', 'apply_result'):
@@ -1272,8 +1276,9 @@ def build_parser():
                    help=f'So viele ms vor Mitternacht senden (0–{int(MAX_LEAD_SECONDS * 1000)}); Standard: automatisch gemessen.')
     p.add_argument('--no-limit', action='store_true',
                    help='Lokales 1-Anfrage-pro-Tag-Limit deaktivieren (auf eigene Verantwortung).')
-    p.add_argument('--no-decode', action='store_true',
-                   help='Token NICHT automatisch URL-dekodieren (normalerweise erwünscht).')
+    p.add_argument('--decode', action='store_true',
+                   help='Token URL-dekodieren (%%3D->=). Standard: AUS – der Browser-Cookie wird '
+                        'normalerweise unverändert gesendet, so wie die funktionierenden Tools es tun.')
     p.add_argument('--lang', choices=('de', 'en'), default='de', help='Sprache (Standard: de).')
     p.add_argument('--no-color', action='store_true', help='Keine Farbausgabe.')
     p.add_argument('--verbose', action='store_true', help='Diagnoseausgaben anzeigen.')
@@ -1323,10 +1328,13 @@ def main(argv=None):
         print(f'{palette.red}{render(text("need_token"))}{palette.reset}')
         print(render(text('token_invalid')))
         return 2
-    if not args.no_decode:
+    if args.decode:
         token, decoded = maybe_url_decode(token)
         if decoded:
             emit('info', text('token_decoded'))
+    elif '%' in token:
+        # Likely percent-encoded; the browser sends it verbatim, so we do too.
+        emit('hint', text('token_encoded_hint'))
     if not valid_token(token):
         print(f'{palette.red}{render(text("token_invalid"))}{palette.reset}')
         print(f'{palette.dim}  (Länge/length {len(token)}, {token_reject_reason(token)}){palette.reset}')
