@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Offline-Selbsttest für xiaomi_unlock_termux.py.
+
+Prüft die portierte Kernlogik (Parsing, Token-Handling, Zeitmathematik,
+lokales Buch und den run_batch-Ablauf) ohne Zugriff auf Xiaomi oder NTP.
+Nutzung:  python3 selftest.py
+"""
+import importlib.util
+import sys
+import tempfile
+import threading
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+PATH = Path(__file__).resolve().parent / 'xiaomi_unlock_termux.py'
+spec = importlib.util.spec_from_file_location('xut', PATH)
+app = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = app
+spec.loader.exec_module(app)
+
+
+class FakeClock:
+    def __init__(self, timestamp=1000.0):
+        self._ts = timestamp
+
+    def now(self):
+        return self._ts
+
+    def wait_until(self, target, cancel):
+        if cancel.is_set():
+            return False
+        self._ts = max(self._ts, target)
+        return True
+
+
+class FakeClient:
+    def __init__(self, outcomes=None, state='ready'):
+        self.outcomes = list(outcomes or [])
+        self.state = app.Outcome(state, state)
+        self.sends = 0
+        self.checks = 0
+
+    def identify(self, credential):
+        return '12345'
+
+    def status(self, credential, cancel=None):
+        self.checks += 1
+        return self.state
+
+    def apply(self, credential, deadline=None):
+        self.sends += 1
+        return self.outcomes.pop(0)
+
+
+def collect():
+    events = []
+    return events, (lambda kind, value: events.append((kind, value)))
+
+
+class TokenTests(unittest.TestCase):
+    def test_valid_token(self):
+        self.assertTrue(app.valid_token('abc123DEF'))
+        for bad in ['', 'N/A', '1', 'a;b', 'a,b', 'a"b', 'a\\b', 'a\nb', 'x' * 9000]:
+            self.assertFalse(app.valid_token(bad), bad)
+
+    def test_clean_token_plain(self):
+        self.assertEqual(app.clean_token('  tok3n  '), 'tok3n')
+        self.assertEqual(app.clean_token('"tok3n"'), 'tok3n')
+
+    def test_clean_token_from_cookie_string(self):
+        raw = 'foo=1; new_bbs_serviceToken=THE_TOKEN; versionCode=500411;'
+        self.assertEqual(app.clean_token(raw), 'THE_TOKEN')
+
+    def test_clean_token_from_pair(self):
+        self.assertEqual(app.clean_token('new_bbs_serviceToken=ABC'), 'ABC')
+        self.assertEqual(app.clean_token('someCookie=XYZ'), 'XYZ')
+
+
+class DeadlineTests(unittest.TestCase):
+    def test_variants(self):
+        app.LANGUAGE = 'en'
+        self.assertEqual(app.render(app.display_deadline('12/31')), '31 Dec')
+        self.assertEqual(app.render(app.display_deadline('1/2/2026')), '02 Jan/2026')
+        self.assertIn('Beijing', app.render(app.display_deadline('1/2 09:30')))
+        self.assertEqual(app.render(app.display_deadline('garbage')),
+                         app.CATALOG['en']['deadline_unknown'])
+        app.LANGUAGE = 'de'
+        self.assertEqual(app.render(app.display_deadline('12/31')), '31.12')
+
+
+class StatusTests(unittest.TestCase):
+    def test_states(self):
+        self.assertEqual(app.parse_status({'code': 0, 'data': {'is_pass': 4, 'button_state': 1}}).kind, 'ready')
+        self.assertEqual(app.parse_status({'code': 0, 'data': {'is_pass': 4, 'button_state': 2, 'deadline_format': '1/2'}}).kind, 'blocked')
+        self.assertEqual(app.parse_status({'code': 0, 'data': {'is_pass': 4, 'button_state': 3}}).kind, 'young')
+        self.assertEqual(app.parse_status({'code': 0, 'data': {'is_pass': 1, 'deadline_format': '1/2'}}).kind, 'approved')
+        self.assertEqual(app.parse_status({'code': 100004}).kind, 'expired')
+        for bad in [{}, {'code': 9, 'data': {'is_pass': 4, 'button_state': 1}},
+                    {'code': 0, 'data': None}, {'code': 0, 'data': {'is_pass': 4, 'button_state': 9}},
+                    {'code': 0, 'data': {'is_pass': 'x'}}]:
+            self.assertEqual(app.parse_status(bad).kind, 'error', bad)
+
+    def test_private_fields_never_leak(self):
+        payload = {'code': 0, 'data': {'is_pass': 3, 'token': 'secret', 'email': 'a@b.test'}}
+        rendered = app.render(app.parse_status(payload).message)
+        self.assertNotIn('secret', rendered)
+        self.assertNotIn('a@b.test', rendered)
+
+
+class ApplicationTests(unittest.TestCase):
+    def test_codes(self):
+        self.assertEqual(app.parse_application({'code': 0, 'data': {'apply_result': 1}}).kind, 'approved')
+        self.assertEqual(app.parse_application({'code': 0, 'data': {'apply_result': 3, 'deadline_format': '1/2'}}).kind, 'quota')
+        self.assertEqual(app.parse_application({'code': 0, 'data': {'apply_result': 4, 'deadline_format': '1/2'}}).kind, 'blocked')
+        self.assertEqual(app.parse_application({'code': 0, 'data': {'apply_result': 5}}).kind, 'deferred')
+        self.assertEqual(app.parse_application({'code': 0, 'data': {'apply_result': 6}}).kind, 'cooldown')
+        self.assertEqual(app.parse_application({'code': 100003}).kind, 'verify')
+        self.assertEqual(app.parse_application({'code': 100004}).kind, 'expired')
+        self.assertEqual(app.parse_application({'code': 100001, 'msg': 'need login'}).kind, 'expired')
+        self.assertEqual(app.parse_application({'code': 100001}).kind, 'parameters')
+        self.assertEqual(app.parse_application({'code': 100002}).kind, 'csrf')
+        self.assertEqual(app.parse_application('not-a-dict').kind, 'uncertain')
+
+
+class IdentityTests(unittest.TestCase):
+    def test_identity(self):
+        self.assertEqual(app.parse_identity({'code': 0, 'data': {'user_id': 42}}).account_id, '42')
+        self.assertEqual(app.parse_identity({'code': 0, 'data': {'userId': 'abc'}}).account_id, 'abc')
+        self.assertEqual(app.parse_identity({'code': 0, 'data': {'user_id': 1, 'userId': 2}}).kind, 'error')
+        self.assertEqual(app.parse_identity({'code': 0, 'data': {'user_id': 0}}).kind, 'error')
+        self.assertEqual(app.parse_identity({'code': 9, 'data': {}}).kind, 'error')
+
+
+class ClockTests(unittest.TestCase):
+    def test_next_midnight_is_beijing(self):
+        ts = app.next_midnight(1000.0)
+        dt = datetime.fromtimestamp(ts, app.BEIJING)
+        self.assertEqual((dt.hour, dt.minute, dt.second), (0, 0, 0))
+        self.assertGreater(ts, 1000.0)
+
+    def test_synced_clock_reanchor_rejects_big_jump(self):
+        base = app.SyncedClock(1000.0)
+
+        class Other:
+            def now(self):
+                return 1000.5
+        self.assertAlmostEqual(base.reanchor(Other()), 0.5, delta=0.2)
+
+        class Far:
+            def now(self):
+                return 9999.0
+        with self.assertRaises(app.UserError):
+            base.reanchor(Far())
+
+    def test_wait_until_honours_cancel(self):
+        clk = app.SyncedClock(1000.0)
+        ev = threading.Event()
+        ev.set()
+        self.assertFalse(clk.wait_until(clk.now() + 100, ev))
+
+
+class LedgerTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.ledger = app.AttemptLedger(Path(self.dir.name) / 'a.sqlite3')
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_one_per_day(self):
+        now = 1_700_000_000.0
+        self.assertIsNone(self.ledger.reserve('acct', now, target=now))
+        # Second reservation same Beijing day is blocked.
+        guard = self.ledger.reserve('acct', now, target=now)
+        self.assertEqual(guard.kind, 'local_limit')
+
+    def test_release_frees_slot(self):
+        now = 1_700_000_000.0
+        self.assertIsNone(self.ledger.reserve('acct', now, target=now))
+        self.ledger.release('acct', now, now)
+        self.assertIsNone(self.ledger.reserve('acct', now, target=now))
+
+    def test_cooldown_blocks(self):
+        now = 1_700_000_000.0
+        self.ledger.remember('acct', app.Outcome('cooldown', 'x', retry_at=now + 3600), now)
+        guard = self.ledger.check('acct', now)
+        self.assertEqual(guard.kind, 'cooldown')
+
+
+class RunBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.target = 10_000.0
+        self.cancel = threading.Event()
+
+    def test_ready_then_approved(self):
+        client = FakeClient(outcomes=[app.Outcome('approved', 'ok')], state='ready')
+        clock = FakeClock(self.target - 3600)
+        events, emit = collect()
+        out = app.run_batch(client, app.Credential('tok'), clock, self.target, 1,
+                            self.cancel, emit, resynchronize=None, lead=0.0)
+        self.assertEqual(out.kind, 'approved')
+        self.assertEqual(client.sends, 1)
+
+    def test_not_ready_sends_nothing(self):
+        client = FakeClient(state='blocked')
+        clock = FakeClock(self.target - 3600)
+        events, emit = collect()
+        out = app.run_batch(client, app.Credential('tok'), clock, self.target, 1,
+                            self.cancel, emit, resynchronize=None, lead=0.0)
+        self.assertEqual(out.kind, 'blocked')
+        self.assertEqual(client.sends, 0)
+
+    def test_connect_failed_is_retried(self):
+        client = FakeClient(outcomes=[app.Outcome('connect_failed', 'x'),
+                                      app.Outcome('approved', 'ok')], state='ready')
+        clock = FakeClock(self.target - 3600)
+        events, emit = collect()
+        out = app.run_batch(client, app.Credential('tok'), clock, self.target, 1,
+                            self.cancel, emit, resynchronize=None, lead=0.0)
+        self.assertEqual(out.kind, 'approved')
+        self.assertEqual(client.sends, 2)
+
+    def test_cancel_before_send(self):
+        client = FakeClient(outcomes=[app.Outcome('approved', 'ok')], state='ready')
+        clock = FakeClock(self.target - 3600)
+        self.cancel.set()
+        events, emit = collect()
+        out = app.run_batch(client, app.Credential('tok'), clock, self.target, 1,
+                            self.cancel, emit, resynchronize=None, lead=0.0)
+        self.assertEqual(out.kind, 'cancelled')
+        self.assertEqual(client.sends, 0)
+
+
+class DryRunTests(unittest.TestCase):
+    def test_apply_dry_run_sends_nothing(self):
+        client = app.MiClient(http=object(), ledger=None, dry_run=True)
+        out = client.apply(app.Credential('tok'))
+        self.assertEqual(out.kind, 'finished')
+        self.assertIn('TEST', app.render(out.message).upper())
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

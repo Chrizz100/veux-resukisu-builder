@@ -1,0 +1,185 @@
+# Xiaomi Bootloader-Unlock für Termux / Android
+
+Ein einzelnes Kommandozeilen-Tool, das die **Autorisierung** für den
+Bootloader-Unlock eines Xiaomi-Kontos exakt um **00:00 Uhr Peking-Zeit (UTC+8)**
+anfragt – dort, wo das tägliche Kontingent freigeschaltet wird.
+
+Es führt zwei bestehende Projekte zu einem Termux-tauglichen Werkzeug zusammen:
+
+| Herkunft | Was übernommen wurde |
+|---|---|
+| **XiaomiUnlock 1.4.1** (Desktop/GUI) | Die bewährte Engine: NTP-Zeitsync über mehrere Server, Latenzausgleich, sauberes Mitternachts-Dispatch-Fenster, lokales 1-Anfrage-pro-Tag-Limit, keine Wiederholung bei unklarem Ergebnis. |
+| **GetTokens / NScript** (GNOME/Linux) | Der schlanke CLI-Ablauf: Token bereitstellen → Status prüfen → auf Mitternacht warten → Anfrage senden. |
+
+Für Termux wurden **GUI (Tkinter)**, **Selenium** und das **Auslesen von Desktop-Browser-Cookies**
+entfernt – das funktioniert auf Android nicht. Stattdessen gibst du den
+Session-Token **einmal manuell** an (siehe unten).
+
+> ⚠️ **Wichtig & ehrlich:** Dieses Tool fragt nur die *Erlaubnis* an. Das
+> eigentliche Entsperren des Geräts machst du danach separat mit **Mi Unlock**
+> bzw. **fastboot**. Es gibt **keine Garantie**: Das Kontingent ist in
+> Millisekunden weg, Xiaomi kann jederzeit eine Verifizierung verlangen, der
+> Token kann ablaufen. Nutze es nur für dein **eigenes** Konto/Gerät.
+
+---
+
+## 1. Voraussetzungen
+
+- Ein **Xiaomi-/Mi-Konto**, das älter als **30 Tage** ist und in dem in der
+  **Mi Community App** bereits ein Gerät zum Entsperren hinterlegt wurde
+  (`Einstellungen → Zusätzliche Einstellungen → Entwickleroptionen → Mi Unlock-Status`
+  am Telefon bzw. der Antrag in der Community).
+- **Termux** (am besten von F-Droid oder GitHub, nicht die veraltete Play-Store-Version).
+- Internet. **WLAN empfohlen** – manche Mobilfunknetze blockieren NTP (UDP-Port 123),
+  das Tool braucht aber eine genaue Uhrzeit.
+
+## 2. Installation (in Termux)
+
+```bash
+pkg update && pkg upgrade -y
+pkg install -y python
+pip install urllib3 ntplib
+
+# Optional, aber empfohlen: zuverlässiger Wake-Lock
+pkg install -y termux-api
+# und die App "Termux:API" aus F-Droid installieren
+```
+
+Oder einfach das beiliegende Skript ausführen:
+
+```bash
+bash setup.sh
+```
+
+Kopiere die Datei `xiaomi_unlock_termux.py` nach Termux (z. B. in `~/` oder
+`~/storage/shared/` nach `termux-setup-storage`).
+
+Abhängigkeiten prüfen (ohne Netzwerk):
+
+```bash
+python xiaomi_unlock_termux.py --check
+```
+
+## 3. Den Token `new_bbs_serviceToken` auf Android holen
+
+Das ist der einzige manuelle Schritt. Du brauchst den Cookie
+`new_bbs_serviceToken` von `new.c.mi.com` **nach dem Login**. Dieser Cookie ist
+„HttpOnly“, `document.cookie` im Browser zeigt ihn also **nicht** – du brauchst
+einen Cookie-Betrachter, der den Cookie-Speicher liest.
+
+**Methode A – Kiwi Browser + Cookie-Editor (am einfachsten auf Android):**
+
+1. **Kiwi Browser** installieren (Chromium-basiert, unterstützt Erweiterungen).
+2. Erweiterung **„Cookie-Editor“** aus dem Chrome Web Store hinzufügen.
+3. In Kiwi `https://new.c.mi.com/global` öffnen und mit deinem Mi-Konto **anmelden**
+   (ggf. Region/Global, Verifizierungscode eingeben).
+4. Auf der eingeloggten Seite die Erweiterung **Cookie-Editor** öffnen.
+5. Den Eintrag **`new_bbs_serviceToken`** suchen und seinen **Wert** kopieren.
+
+**Methode B – auf dem PC extrahieren, dann aufs Handy übertragen:**
+
+1. Am PC in Firefox/Chrome bei `https://new.c.mi.com/global` anmelden.
+2. Entwicklertools (F12) → *Application/Storage → Cookies → https://new.c.mi.com*.
+3. Wert von `new_bbs_serviceToken` kopieren und sicher aufs Handy bringen
+   (z. B. über die Zwischenablage-Synchronisierung oder eine Notiz).
+
+> Du kannst entweder nur den reinen Wert oder den ganzen Cookie-String
+> (`new_bbs_serviceToken=...;`) einfügen – das Tool extrahiert den Wert selbst.
+
+## 4. Verwendung
+
+**Zuerst den Token/Status prüfen (sendet nichts, plant nichts):**
+
+```bash
+python xiaomi_unlock_termux.py --check-only --token "DEIN_TOKEN"
+```
+
+Mögliche Status:
+- *Sitzung bestätigt …* → alles bereit.
+- *Berechtigung bereits erteilt …* → du kannst schon mit Mi Unlock weitermachen.
+- *Anfragen bis … gesperrt* / *Konto jünger als 30 Tage* → warten.
+- *Sitzung abgelaufen …* → neuen Token holen (Schritt 3).
+
+**Für die nächste Mitternacht (Peking) planen:**
+
+```bash
+python xiaomi_unlock_termux.py --token "DEIN_TOKEN"
+```
+
+Das Tool synchronisiert die Zeit, zeigt die Zielzeit in deiner Ortszeit und in
+Pekinger Zeit an und wartet. Lass Termux laufen und **das Gerät wach**. Abbrechen
+jederzeit mit **Strg+C**.
+
+**Token aus Datei (kompatibel zu `token.txt`):** Lege eine Datei `token.txt`
+neben das Skript (erste gültige Zeile = Token) und starte ohne `--token`:
+
+```bash
+python xiaomi_unlock_termux.py
+```
+
+**Testlauf ohne echten Versand (zum Üben des Ablaufs/Timings):**
+
+```bash
+python xiaomi_unlock_termux.py --dry-run --token "DEIN_TOKEN"
+```
+
+Alle Optionen:
+
+| Option | Bedeutung |
+|---|---|
+| `--token WERT` | Token direkt übergeben (roh oder als Cookie-String). |
+| `--token-file PFAD` | Token aus dieser Datei lesen (sonst `./token.txt`). |
+| `--check-only` | Nur Status prüfen und beenden. |
+| `--dry-run` | Kompletter Zeitablauf, aber **kein** echter Request, keine Buchung. |
+| `--days N` | N Tage im Voraus planen (1 = nächste Mitternacht, Standard). |
+| `--lead-ms MS` | So viele ms vor Mitternacht senden (0–500). Standard: automatisch gemessen. |
+| `--no-limit` | Lokales 1-Anfrage-pro-Tag-Limit deaktivieren (auf eigene Verantwortung). |
+| `--lang de\|en` | Sprache (Standard: `de`). |
+| `--no-color` | Keine Farben. |
+| `--verbose` | Diagnoseausgaben (Latenz, Dispatch-Versatz …). |
+| `--check` | Nur Abhängigkeiten prüfen. |
+
+Alternativ per Umgebungsvariable: `export XIAOMI_TOKEN="DEIN_TOKEN"`.
+
+## 5. Wie das Timing funktioniert (ehrlich)
+
+- Die Uhr wird gegen mehrere NTP-Server geprüft; mindestens zwei müssen
+  übereinstimmen. ~90 s vor Mitternacht wird erneut synchronisiert.
+- ~60 s vorher wird die Netzwerklatenz gemessen und der Versand um die halbe
+  Laufzeit (max. 500 ms) **vorgezogen**, damit die Anfrage *nahe* Mitternacht
+  **ankommt**. Mit `--lead-ms 0` abschaltbar.
+- ~15 s vorher läuft die finale Statusprüfung und wärmt die Verbindung.
+- Gesendet wird genau ein POST im 1-Sekunden-Fenster um Mitternacht. Nur ein
+  **beweisbar nie geöffneter** Verbindungsversuch wird (max. 2×) wiederholt. Ein
+  unklares Ergebnis wird **nie** erneut gesendet.
+
+Versand ≠ Ankunft: exakte Ankunft lässt sich nicht garantieren (Netz, DNS,
+Server, Betriebssystem). Das ist eine Schätzung, keine Echtzeit-Garantie.
+
+## 6. Problembehebung
+
+- **„Zeit konnte nicht synchronisiert werden“**: Dein Netz blockiert NTP.
+  Nutze WLAN; prüfe, dass `time.google.com`, `time.cloudflare.com`,
+  `pool.ntp.org` erreichbar sind.
+- **„Sitzung abgelaufen“ (Code 100004)**: Token ist alt → neu holen (Schritt 3).
+- **Gerät schläft ein**: `pkg install termux-api` + App „Termux:API“ installieren
+  (Wake-Lock). Zusätzlich Akku-Optimierung für Termux deaktivieren und Bildschirm
+  anlassen.
+- **„bereits eine Anfrage heute vermerkt“**: Das lokale Tageslimit greift
+  (Schutz). Mit `--no-limit` umgehbar, wenn du weißt, was du tust.
+
+## 7. Dateien
+
+```
+xiaomi_unlock_termux.py   Das Tool (alles in einer Datei)
+selftest.py               Offline-Tests der Kernlogik:  python3 selftest.py
+setup.sh                  Termux-Installationshilfe
+README.md                 Diese Anleitung
+```
+
+## 8. Credits
+
+Zusammengeführt aus **XiaomiUnlock 1.4.1** und **GetTokens/NScript**
+(Community-Arbeit von *byBestix* / *eramix3* im XDA-Forum). Die API-Endpunkte und
+die Timing-Logik stammen aus diesen Vorlagen. Keine offizielle Xiaomi-Software,
+keine Entsperr-Garantie.
