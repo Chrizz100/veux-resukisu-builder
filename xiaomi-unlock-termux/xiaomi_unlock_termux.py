@@ -929,9 +929,16 @@ class MiClient:
 
     def apply(self, credential, deadline=None):
         if self.dry_run:
-            # Testlauf: kein echter POST, keine Buchung.
-            self.discard_prepared()
-            return Outcome('finished', text('dry_run_done'))
+            # Testlauf: kein echter POST und keine Buchung, aber dieselbe
+            # Zeit-Schutzprüfung wie im Ernstfall, damit ein Timing-Problem
+            # (z. B. 'prepare_early') auch im Test sichtbar würde.
+            prepared = self._prepared
+            try:
+                if prepared is not None and self.now() < prepared[1] - self._lead:
+                    return Outcome('error', text('prepare_early'))
+                return Outcome('finished', text('dry_run_done'))
+            finally:
+                self.discard_prepared()
         prepared = self._prepared
         if prepared is not None and prepared[0] != credential:
             self.discard_prepared()
