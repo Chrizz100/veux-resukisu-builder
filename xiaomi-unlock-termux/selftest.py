@@ -82,6 +82,21 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(app.clean_token('new_bbs_serviceToken=ABC=; versionCode=1'), 'ABC=')
         self.assertEqual(app.clean_token('"x1y2=z3="'), 'x1y2=z3=')
 
+    def test_url_decode(self):
+        # The real-world case: '=' arrives as '%3D', '+' as '%2B', '/' as '%2F'.
+        self.assertEqual(app.maybe_url_decode('Pdb123%3D'), ('Pdb123=', True))
+        self.assertEqual(app.maybe_url_decode('a%2Bb%2Fc%3D'), ('a+b/c=', True))
+        # Nothing to decode -> unchanged, not flagged.
+        self.assertEqual(app.maybe_url_decode('Pdb123='), ('Pdb123=', False))
+        self.assertEqual(app.maybe_url_decode('plainTOKEN'), ('plainTOKEN', False))
+        # A decode that would introduce an illegal char (';') is rejected.
+        self.assertEqual(app.maybe_url_decode('a%3Bb'), ('a%3Bb', False))
+
+    def test_token_reject_reason(self):
+        self.assertIn('empty', app.token_reject_reason(''))
+        self.assertIn('SPACE', app.token_reject_reason('abc def'))
+        self.assertIn('NON-ASCII', app.token_reject_reason('abcé'))
+
 
 class DeadlineTests(unittest.TestCase):
     def test_variants(self):

@@ -149,6 +149,7 @@ CATALOG = {
         'token_prompt': 'Füge den new_bbs_serviceToken ein und drücke Enter:\n> ',
         'token_invalid': 'Der Token ist leer oder ungültig. Siehe README, wie man ihn auf Android bekommt.',
         'token_from_file': 'Token aus Datei geladen: {path}',
+        'token_decoded': 'Token war URL-kodiert und wurde dekodiert (z. B. %3D -> =).',
         'syncing': 'Synchronisiere die Zeit über mehrere NTP-Server…',
         'synced': 'Zeit synchronisiert.',
         'checking': 'Prüfe Kontostatus…',
@@ -235,6 +236,7 @@ CATALOG = {
         'token_prompt': 'Paste the new_bbs_serviceToken and press Enter:\n> ',
         'token_invalid': 'The token is empty or invalid. See the README for how to get it on Android.',
         'token_from_file': 'Token loaded from file: {path}',
+        'token_decoded': 'Token was URL-encoded and has been decoded (e.g. %3D -> =).',
         'syncing': 'Synchronizing time across several NTP servers…',
         'synced': 'Time synchronized.',
         'checking': 'Checking account status…',
@@ -328,6 +330,21 @@ def clean_token(value):
         value = match.group(1)
     value = value.strip().strip('"').strip("'").strip()
     return value.split(';', 1)[0].strip()
+
+
+def maybe_url_decode(token):
+    """Many cookie viewers show the value percent-encoded (e.g. '=' as '%3D').
+
+    Xiaomi expects the raw value the browser would send, so decode it. Only
+    accept the result if it still looks like a valid token, and only report a
+    change when decoding actually did something.
+    """
+    if isinstance(token, str) and '%' in token:
+        import urllib.parse
+        decoded = urllib.parse.unquote(token)
+        if decoded != token and valid_token(decoded):
+            return decoded, True
+    return token, False
 
 
 def token_reject_reason(value):
@@ -1255,6 +1272,8 @@ def build_parser():
                    help=f'So viele ms vor Mitternacht senden (0–{int(MAX_LEAD_SECONDS * 1000)}); Standard: automatisch gemessen.')
     p.add_argument('--no-limit', action='store_true',
                    help='Lokales 1-Anfrage-pro-Tag-Limit deaktivieren (auf eigene Verantwortung).')
+    p.add_argument('--no-decode', action='store_true',
+                   help='Token NICHT automatisch URL-dekodieren (normalerweise erwünscht).')
     p.add_argument('--lang', choices=('de', 'en'), default='de', help='Sprache (Standard: de).')
     p.add_argument('--no-color', action='store_true', help='Keine Farbausgabe.')
     p.add_argument('--verbose', action='store_true', help='Diagnoseausgaben anzeigen.')
@@ -1304,6 +1323,10 @@ def main(argv=None):
         print(f'{palette.red}{render(text("need_token"))}{palette.reset}')
         print(render(text('token_invalid')))
         return 2
+    if not args.no_decode:
+        token, decoded = maybe_url_decode(token)
+        if decoded:
+            emit('info', text('token_decoded'))
     if not valid_token(token):
         print(f'{palette.red}{render(text("token_invalid"))}{palette.reset}')
         print(f'{palette.dim}  (Länge/length {len(token)}, {token_reject_reason(token)}){palette.reset}')
