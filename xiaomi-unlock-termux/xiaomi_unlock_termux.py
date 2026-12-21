@@ -160,6 +160,7 @@ CATALOG = {
         'remaining': 'Verbleibend bis Mitternacht Peking: {h:02d}:{m:02d}:{s:02d}',
         'keep_awake': 'Gerät wach halten, Akku-Optimierung für Termux deaktivieren, Verbindung halten.',
         'too_close': 'Achtung: Mitternacht ist sehr nah ({sec:.0f}s). Die Vorbereitung könnte nicht rechtzeitig fertig werden.',
+        'test_target': 'TESTMODUS: Zielzeit künstlich auf jetzt + {sec:.0f}s gesetzt (nicht die echte Mitternacht).',
         'wakelock_on': 'termux-wake-lock aktiviert (verhindert Schlafmodus).',
         'wakelock_hint': 'Tipp: Installiere Termux:API und das Paket "termux-api" für einen stabilen Wake-Lock.',
         'cancel_hint': 'Abbrechen jederzeit mit Strg+C.',
@@ -250,6 +251,7 @@ CATALOG = {
         'remaining': 'Remaining until Beijing midnight: {h:02d}:{m:02d}:{s:02d}',
         'keep_awake': 'Keep the device awake, disable battery optimization for Termux, keep the connection.',
         'too_close': 'Warning: midnight is very close ({sec:.0f}s). Preparation may not finish in time.',
+        'test_target': 'TEST MODE: target time set artificially to now + {sec:.0f}s (not the real midnight).',
         'wakelock_on': 'termux-wake-lock enabled (prevents sleep).',
         'wakelock_hint': 'Tip: install Termux:API and the "termux-api" package for a reliable wake lock.',
         'cancel_hint': 'Cancel at any time with Ctrl+C.',
@@ -1349,6 +1351,8 @@ def build_parser():
                    help='Kompletter Zeitablauf bis Mitternacht, aber KEIN echter Request und keine Buchung.')
     p.add_argument('--days', type=int, default=1,
                    help='Für wie viele Tage im Voraus (1 = nächste Mitternacht Peking). Standard: 1.')
+    p.add_argument('--target-in', type=float, default=None, metavar='SEKUNDEN',
+                   help='TEST: Zielzeit auf jetzt + N Sekunden setzen statt Mitternacht (am besten mit --dry-run; ~120 empfohlen).')
     p.add_argument('--lead-ms', type=float, default=None,
                    help=f'So viele ms vor Mitternacht senden (0–{int(MAX_LEAD_SECONDS * 1000)}); Standard: automatisch gemessen.')
     p.add_argument('--no-limit', action='store_true',
@@ -1472,7 +1476,11 @@ def main(argv=None):
         emit('info', text('synced'))
 
         # 4) Zielzeitpunkt bestimmen
-        target = next_midnight(clock.now()) + (args.days - 1) * 86400
+        if args.target_in is not None:
+            target = clock.now() + max(args.target_in, 1.0)
+            emit('hint', text('test_target', sec=args.target_in))
+        else:
+            target = next_midnight(clock.now()) + (args.days - 1) * 86400
         print()
         print(f'{palette.bold}{render(text("scheduled_for", local=fmt_local(target), beijing=fmt_beijing(target)))}{palette.reset}')
         remaining = target - clock.now()
