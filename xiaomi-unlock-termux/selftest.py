@@ -10,6 +10,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +58,34 @@ class FakeClient:
 def collect():
     events = []
     return events, (lambda kind, value: events.append((kind, value)))
+
+
+class _FakeResp:
+    def __init__(self, method, url, posts):
+        self.headers = {}
+        if method == 'POST' and '/apply/bl-auth' in url:
+            posts[0] += 1
+            payload = {"code": 0, "data": {"apply_result": 1}}
+        elif '/user/bl-switch/state' in url:
+            payload = {"code": 0, "data": {"is_pass": 4, "button_state": 1}}
+        else:
+            payload = {"code": 0, "data": {}}
+        self.status = 200
+        self.data = json.dumps(payload).encode()
+
+    def release_conn(self):
+        pass
+
+
+class _FakeHTTP:
+    def __init__(self):
+        self.posts = [0]
+
+    def request(self, method, url, headers=None, body=None, **kw):
+        return _FakeResp(method, url, self.posts)
+
+    def clear(self):
+        pass
 
 
 class TokenTests(unittest.TestCase):
@@ -274,6 +303,37 @@ class RunBatchTests(unittest.TestCase):
                             self.cancel, emit, resynchronize=None, lead=0.0)
         self.assertEqual(out.kind, 'cancelled')
         self.assertEqual(client.sends, 0)
+
+
+class DispatchTests(unittest.TestCase):
+    """Regression: apply() must not refuse with 'prepare_early' when the client
+    uses the same synchronized clock as the scheduler (now=clock.now)."""
+
+    def test_apply_fires_at_target_with_synced_clock_ahead_of_system(self):
+        # Synced clock 50 ms ahead of the system clock: the old bug (apply using
+        # time.time) fired a hair early and returned 'prepare_early'.
+        clock = app.SyncedClock(time.time() + 0.050)
+        http = _FakeHTTP()
+        client = app.MiClient(http=http, ledger=None, now=clock.now)
+        cred = app.Credential('tok')
+        target = clock.now()  # fire immediately
+        self.assertIsNone(client.prepare_application(cred, target, lead=0.0))
+        out = client.apply(cred, deadline=target + 1.0)
+        self.assertEqual(out.kind, 'approved')
+        self.assertEqual(http.posts[0], 1)
+
+    def test_apply_with_system_clock_can_refuse_early(self):
+        # Demonstrates WHY the wiring matters: a client on the system clock while
+        # the target is set from a 500 ms-ahead synced clock refuses to send.
+        clock = app.SyncedClock(time.time() + 0.500)
+        http = _FakeHTTP()
+        client = app.MiClient(http=http, ledger=None, now=time.time)
+        cred = app.Credential('tok')
+        target = clock.now()
+        self.assertIsNone(client.prepare_application(cred, target, lead=0.0))
+        out = client.apply(cred, deadline=target + 1.0)
+        self.assertEqual(out.kind, 'error')  # prepare_early -> nothing sent
+        self.assertEqual(http.posts[0], 0)
 
 
 class DryRunTests(unittest.TestCase):

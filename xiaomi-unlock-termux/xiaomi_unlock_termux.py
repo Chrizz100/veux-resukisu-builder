@@ -1474,6 +1474,11 @@ def main(argv=None):
         if clock is None:
             raise UserError(text('schedule_cancelled'))
         emit('info', text('synced'))
+        # Critical: the dispatch guards in apply()/request() compare against
+        # client.now(). It must be the SAME synchronized clock that run_batch's
+        # wait_until() uses, otherwise apply fires a hair early and is refused
+        # with 'prepare_early'. (Matches the reference tool's now=clock.now.)
+        client.now = clock.now
 
         # 4) Zielzeitpunkt bestimmen
         if args.target_in is not None:
