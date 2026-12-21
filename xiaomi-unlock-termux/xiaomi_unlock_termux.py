@@ -330,6 +330,33 @@ def clean_token(value):
     return value.split(';', 1)[0].strip()
 
 
+def token_reject_reason(value):
+    """Explain, without revealing the value, why valid_token() rejects a token."""
+    if not isinstance(value, str) or len(value) == 0:
+        return 'leer / empty'
+    if len(value) > 8192:
+        return 'zu lang / too long'
+    if value in {'N/A', '1', '2', '3', '4'}:
+        return f'Platzhalter / placeholder ({value!r})'
+    bad = []
+    for char in sorted(set(value)):
+        if 32 < ord(char) < 127 and char not in ';,"\\':
+            continue
+        if char == ' ':
+            bad.append('SPACE')
+        elif char == '\t':
+            bad.append('TAB')
+        elif ord(char) < 32 or ord(char) == 127:
+            bad.append(f'CTRL-0x{ord(char):02X}')
+        elif ord(char) > 127:
+            bad.append(f'NON-ASCII-U+{ord(char):04X}')
+        else:
+            bad.append(repr(char))
+    if bad:
+        return 'unerlaubte Zeichen / illegal chars: ' + ', '.join(bad)
+    return 'unbekannt / unknown'
+
+
 def display_deadline(value):
     """The old API returns month/day without a year or a timezone."""
     if isinstance(value, str):
@@ -1279,6 +1306,7 @@ def main(argv=None):
         return 2
     if not valid_token(token):
         print(f'{palette.red}{render(text("token_invalid"))}{palette.reset}')
+        print(f'{palette.dim}  (Länge/length {len(token)}, {token_reject_reason(token)}){palette.reset}')
         return 2
     if args.verbose:
         preview = (token[:3] + '…' + token[-3:]) if len(token) > 8 else '…'
