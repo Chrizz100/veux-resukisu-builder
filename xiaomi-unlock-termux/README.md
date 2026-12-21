@@ -67,16 +67,35 @@ Das ist der einzige manuelle Schritt. Du brauchst den Cookie
 „HttpOnly“, `document.cookie` im Browser zeigt ihn also **nicht** – du brauchst
 einen Cookie-Betrachter, der den Cookie-Speicher liest.
 
-**Methode A – Kiwi Browser + Cookie-Editor (am einfachsten auf Android):**
+**Methode A – Cookie-Editor-JSON-Export (empfohlen, narrensicher):**
+
+Beim manuellen Kopieren wird der lange Wert auf dem Handy leicht abgeschnitten.
+Der JSON-Export umgeht das komplett – das Tool zieht sich den richtigen Eintrag
+selbst heraus (automatisch den `.mi.com`-Eintrag, vollständiger Wert).
 
 1. **Kiwi Browser** installieren (Chromium-basiert, unterstützt Erweiterungen).
 2. Erweiterung **„Cookie-Editor“** aus dem Chrome Web Store hinzufügen.
-3. In Kiwi `https://new.c.mi.com/global` öffnen und mit deinem Mi-Konto **anmelden**
-   (ggf. Region/Global, Verifizierungscode eingeben).
-4. Auf der eingeloggten Seite die Erweiterung **Cookie-Editor** öffnen.
-5. Den Eintrag **`new_bbs_serviceToken`** suchen und seinen **Wert** kopieren.
+3. In Kiwi **`https://c.mi.com`** öffnen (leitet auf `/global/` weiter) und mit
+   deinem Mi-Konto **vollständig anmelden** (Profil/Avatar muss sichtbar sein).
+4. Cookie-Editor öffnen → unten auf **Export** (Symbol) tippen. Das kopiert alle
+   Cookies als JSON in die Zwischenablage.
+5. In Termux in eine Datei einfügen, z. B.:
+   ```bash
+   nano /sdcard/Download/cookies.json
+   ```
+   Einfügen, speichern (`Strg+O`, Enter, `Strg+X`). Dann:
+   ```bash
+   cd /sdcard/Download && python xiaomi_unlock_termux.py --verbose --check-only
+   ```
+   Das Tool findet `cookies.json` automatisch und extrahiert den Token. (Oder
+   explizit mit `--cookies-json /sdcard/Download/cookies.json`.)
 
-**Methode B – auf dem PC extrahieren, dann aufs Handy übertragen:**
+**Methode B – Wert direkt kopieren:** In Cookie-Editor den Eintrag
+**`new_bbs_serviceToken`** suchen (bei mehreren den mit Domain `.mi.com`) und mit
+dem **Kopieren-Knopf** am Value-Feld kopieren (nicht von Hand markieren). In
+`token.txt` als eine Zeile einfügen.
+
+**Methode C – auf dem PC extrahieren, dann aufs Handy übertragen:**
 
 1. Am PC in Firefox/Chrome bei `https://new.c.mi.com/global` anmelden.
 2. Entwicklertools (F12) → *Application/Storage → Cookies → https://new.c.mi.com*.
@@ -127,8 +146,10 @@ Alle Optionen:
 
 | Option | Bedeutung |
 |---|---|
-| `--token WERT` | Token direkt übergeben (roh oder als Cookie-String). |
-| `--token-file PFAD` | Token aus dieser Datei lesen (sonst `./token.txt`). |
+| `--token WERT` | Token direkt übergeben (roh, Cookie-String oder JSON-Export). |
+| `--cookies-json PFAD` | Cookie-Editor-JSON-Export; Token wird automatisch extrahiert. |
+| `--token-file PFAD` | Token aus dieser Datei lesen (sonst `./cookies.json` bzw. `./token.txt`). |
+| `--decode` | Token URL-dekodieren (`%3D`→`=`). Standard: aus (Browser sendet unverändert). |
 | `--check-only` | Nur Status prüfen und beenden. |
 | `--dry-run` | Kompletter Zeitablauf, aber **kein** echter Request, keine Buchung. |
 | `--days N` | N Tage im Voraus planen (1 = nächste Mitternacht, Standard). |

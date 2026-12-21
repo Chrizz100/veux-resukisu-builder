@@ -149,6 +149,8 @@ CATALOG = {
         'token_prompt': 'Füge den new_bbs_serviceToken ein und drücke Enter:\n> ',
         'token_invalid': 'Der Token ist leer oder ungültig. Siehe README, wie man ihn auf Android bekommt.',
         'token_from_file': 'Token aus Datei geladen: {path}',
+        'token_from_json': 'Token aus Cookie-JSON extrahiert: {path}',
+        'json_no_token': 'In der JSON-Datei wurde kein new_bbs_serviceToken gefunden.',
         'token_decoded': 'Token war URL-kodiert und wurde dekodiert (z. B. %3D -> =).',
         'token_encoded_hint': 'Token enthält %-Zeichen (URL-kodiert) – wird unverändert gesendet. Mit --decode umschaltbar, falls nötig.',
         'syncing': 'Synchronisiere die Zeit über mehrere NTP-Server…',
@@ -237,6 +239,8 @@ CATALOG = {
         'token_prompt': 'Paste the new_bbs_serviceToken and press Enter:\n> ',
         'token_invalid': 'The token is empty or invalid. See the README for how to get it on Android.',
         'token_from_file': 'Token loaded from file: {path}',
+        'token_from_json': 'Token extracted from cookie JSON: {path}',
+        'json_no_token': 'No new_bbs_serviceToken was found in the JSON file.',
         'token_decoded': 'Token was URL-encoded and has been decoded (e.g. %3D -> =).',
         'token_encoded_hint': 'Token contains % (URL-encoded) – sent verbatim. Use --decode to switch if needed.',
         'syncing': 'Synchronizing time across several NTP servers…',
@@ -347,6 +351,67 @@ def maybe_url_decode(token):
         if decoded != token and valid_token(decoded):
             return decoded, True
     return token, False
+
+
+def extract_token_from_cookie_json(data_text):
+    """Pull new_bbs_serviceToken out of a Cookie-Editor / EditThisCookie export.
+
+    Accepts a JSON array of cookie objects, a dict with a nested list, or a
+    single object. When several match, prefer a broad '.mi.com' domain and the
+    longest value (a truncated copy is shorter). Returns the value or None.
+    """
+    try:
+        data = json.loads(data_text)
+    except (ValueError, TypeError):
+        return None
+    found = []
+
+    def visit(obj):
+        if isinstance(obj, dict):
+            name = obj.get('name', obj.get('Name'))
+            if isinstance(name, str) and name.strip() == 'new_bbs_serviceToken':
+                value = obj.get('value', obj.get('Value'))
+                if isinstance(value, str) and value:
+                    domain = str(obj.get('domain', obj.get('Domain', '')))
+                    found.append((domain, value.strip()))
+                return
+            for item in obj.values():
+                visit(item)
+        elif isinstance(obj, list):
+            for item in obj:
+                visit(item)
+
+    visit(data)
+    if not found:
+        return None
+
+    def score(entry):
+        domain, value = entry
+        low = domain.lower()
+        return ('mi.com' in low, low.startswith('.'), len(value))
+
+    return max(found, key=score)[1]
+
+
+def token_from_blob(blob):
+    """Interpret a pasted/loaded blob: a cookie JSON export, a cookie header
+    string ('a=b; new_bbs_serviceToken=...;'), or a plain token value."""
+    if not isinstance(blob, str):
+        return ''
+    stripped = blob.strip()
+    if stripped[:1] in '[{':
+        token = extract_token_from_cookie_json(stripped)
+        if token:
+            return token
+    if 'new_bbs_serviceToken' in stripped:
+        token = clean_token(stripped)
+        if token:
+            return token
+    for line in stripped.splitlines():
+        token = clean_token(line)
+        if valid_token(token):
+            return token
+    return clean_token(stripped)
 
 
 def token_reject_reason(value):
@@ -1204,33 +1269,44 @@ def make_emitter(palette, verbose):
 # ---------------------------------------------------------------------------
 
 def acquire_token(args, emit):
-    # 1) --token
+    # 1) --cookies-json: Cookie-Editor-Export als Datei
+    if getattr(args, 'cookies_json', None):
+        try:
+            blob = Path(args.cookies_json).read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            blob = ''
+        token = extract_token_from_cookie_json(blob) or ''
+        if token:
+            emit('info', text('token_from_json', path=args.cookies_json))
+            return token
+        emit('hint', text('json_no_token'))
+    # 2) --token (akzeptiert Rohwert, Cookie-String oder JSON-Export)
     if args.token:
-        return clean_token(args.token)
-    # 2) Umgebungsvariable
+        return token_from_blob(args.token)
+    # 3) Umgebungsvariable
     env = os.environ.get('XIAOMI_TOKEN')
     if env:
-        return clean_token(env)
-    # 3) Token-Datei (kompatibel mit GetTokens/token.txt: erste gültige Zeile)
+        return token_from_blob(env)
+    # 4) Dateien: cookies.json (JSON-Export) oder token.txt (Wert/Cookie-String)
     candidates = []
     if args.token_file:
         candidates.append(Path(args.token_file))
-    candidates.append(Path.cwd() / 'token.txt')
-    candidates.append(Path(__file__).resolve().parent / 'token.txt')
+    for base in (Path.cwd(), Path(__file__).resolve().parent):
+        candidates.append(base / 'cookies.json')
+        candidates.append(base / 'token.txt')
     for path in candidates:
         try:
             if path.is_file():
-                for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
-                    tok = clean_token(line)
-                    if valid_token(tok):
-                        emit('info', text('token_from_file', path=str(path)))
-                        return tok
+                token = token_from_blob(path.read_text(encoding='utf-8', errors='replace'))
+                if valid_token(token):
+                    emit('info', text('token_from_file', path=str(path)))
+                    return token
         except OSError:
             continue
-    # 4) interaktive Eingabe
+    # 5) interaktive Eingabe (eine Zeile: Rohwert oder Cookie-String)
     if sys.stdin and sys.stdin.isatty():
         try:
-            return clean_token(input(render(text('token_prompt'))))
+            return token_from_blob(input(render(text('token_prompt'))))
         except EOFError:
             return ''
     return ''
@@ -1265,7 +1341,8 @@ def build_parser():
         ),
     )
     p.add_argument('--token', help='new_bbs_serviceToken (roh oder als Cookie-String).')
-    p.add_argument('--token-file', help='Datei, aus der der Token gelesen wird (sonst ./token.txt).')
+    p.add_argument('--token-file', help='Datei, aus der der Token gelesen wird (sonst ./token.txt bzw. ./cookies.json).')
+    p.add_argument('--cookies-json', help='Cookie-Editor-/EditThisCookie-Export (JSON-Datei); der Token wird automatisch extrahiert.')
     p.add_argument('--check-only', action='store_true',
                    help='Nur den Kontostatus prüfen und beenden (sendet nichts, plant nichts).')
     p.add_argument('--dry-run', action='store_true',

@@ -6,6 +6,7 @@ lokales Buch und den run_batch-Ablauf) ohne Zugriff auf Xiaomi oder NTP.
 Nutzung:  python3 selftest.py
 """
 import importlib.util
+import json
 import sys
 import tempfile
 import threading
@@ -91,6 +92,28 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(app.maybe_url_decode('plainTOKEN'), ('plainTOKEN', False))
         # A decode that would introduce an illegal char (';') is rejected.
         self.assertEqual(app.maybe_url_decode('a%3Bb'), ('a%3Bb', False))
+
+    def test_cookie_json_export(self):
+        export = json.dumps([
+            {"domain": "c.mi.com", "name": "other", "value": "nope"},
+            {"domain": "c.mi.com", "name": "new_bbs_serviceToken", "value": "SHORT"},
+            {"domain": ".mi.com", "name": "new_bbs_serviceToken", "value": "LONG_FULL_VALUE%3D"},
+        ])
+        self.assertEqual(app.extract_token_from_cookie_json(export), 'LONG_FULL_VALUE%3D')
+
+    def test_cookie_json_single_and_nested(self):
+        self.assertEqual(app.extract_token_from_cookie_json(
+            '{"name":"new_bbs_serviceToken","value":"ABC123"}'), 'ABC123')
+        self.assertEqual(app.extract_token_from_cookie_json(
+            '{"cookies":[{"name":"new_bbs_serviceToken","value":"XYZ"}]}'), 'XYZ')
+        self.assertIsNone(app.extract_token_from_cookie_json('[{"name":"foo","value":"bar"}]'))
+        self.assertIsNone(app.extract_token_from_cookie_json('not json'))
+
+    def test_token_from_blob(self):
+        self.assertEqual(app.token_from_blob(
+            '[{"domain":".mi.com","name":"new_bbs_serviceToken","value":"JV%3D"}]'), 'JV%3D')
+        self.assertEqual(app.token_from_blob('foo=1; new_bbs_serviceToken=HdR=; v=2'), 'HdR=')
+        self.assertEqual(app.token_from_blob('  plainTOKEN123  '), 'plainTOKEN123')
 
     def test_token_reject_reason(self):
         self.assertIn('empty', app.token_reject_reason(''))
