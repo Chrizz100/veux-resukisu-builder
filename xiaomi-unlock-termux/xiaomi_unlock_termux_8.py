@@ -44,7 +44,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
-APP_VERSION = '1.0-termux-8w'
+APP_VERSION = '1.1-termux-8w'
 COMMUNITY_URL = 'https://new.c.mi.com/global'
 API_BASE = 'https://sgp-api.buy.mi.com/bbs/api/global'
 BEIJING = timezone(timedelta(hours=8))
