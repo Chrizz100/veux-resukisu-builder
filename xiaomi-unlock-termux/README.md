@@ -155,6 +155,12 @@ Alle Optionen:
 | `--days N` | N Tage im Voraus planen (1 = nächste Mitternacht, Standard). |
 | `--lead-ms MS` | So viele ms vor Mitternacht senden (0–500). Standard: automatisch gemessen. |
 | `--no-limit` | Lokales 1-Anfrage-pro-Tag-Limit deaktivieren (auf eigene Verantwortung). |
+| `--workers N` | **Aggressiver Burst:** so viele parallele Verbindungen (Standard **12**, max. 24). |
+| `--single` | Nur **einen** exakt getimten Request senden (wie `--workers 1`). |
+| `--pre-ms MS` | Burst beginnt so viele ms **vor** Mitternacht zu feuern (Standard 400). |
+| `--post-ms MS` | Burst feuert so viele ms **nach** Mitternacht weiter (Standard 1500). |
+| `--log PFAD` | Protokolldatei (JSON-Zeilen). Standard: `./xiaomi-unlock-run.log`. |
+| `--no-log` | Keine Protokolldatei schreiben. |
 | `--lang de\|en` | Sprache (Standard: `de`). |
 | `--no-color` | Keine Farben. |
 | `--verbose` | Diagnoseausgaben (Latenz, Dispatch-Versatz …). |
@@ -169,10 +175,34 @@ Alternativ per Umgebungsvariable: `export XIAOMI_TOKEN="DEIN_TOKEN"`.
 - ~60 s vorher wird die Netzwerklatenz gemessen und der Versand um die halbe
   Laufzeit (max. 500 ms) **vorgezogen**, damit die Anfrage *nahe* Mitternacht
   **ankommt**. Mit `--lead-ms 0` abschaltbar.
-- ~15 s vorher läuft die finale Statusprüfung und wärmt die Verbindung.
-- Gesendet wird genau ein POST im 1-Sekunden-Fenster um Mitternacht. Nur ein
-  **beweisbar nie geöffneter** Verbindungsversuch wird (max. 2×) wiederholt. Ein
-  unklares Ergebnis wird **nie** erneut gesendet.
+- ~15 s vorher läuft die finale Statusprüfung (muss „bereit“ melden).
+- ~4 s vorher öffnet der Burst seine Verbindungen vorab (vorgewärmt) und misst
+  aus dem `Date`-Antwort-Header die **Server-Uhr** von Xiaomi gegen die NTP-Zeit.
+  Weicht sie deutlich ab (≥ 0,75 s), wird das Ziel entsprechend verschoben –
+  denn das Kontingent öffnet nach *Xiaomis* Uhr, nicht nach NTP.
+
+### Aggressiver Burst (Standard)
+
+Das Kontingent ist binnen Millisekunden weg, deshalb feuert das Tool
+standardmäßig einen **parallelen Burst**: mehrere vorgewärmte Verbindungen
+(Standard **12**, `--workers`) schießen in einem Zeitfenster rund um Mitternacht
+wiederholt die Autorisierungsanfrage ab – von ~400 ms **vor** (`--pre-ms`) bis
+~1500 ms **nach** dem Ziel (`--post-ms`). Das überdeckt die verbleibende
+Server-Uhr-Unsicherheit und maximiert die Trefferchance.
+
+- Sobald eine Antwort **definitiv** ist (genehmigt, Kontingent voll, gesperrt,
+  Sitzung abgelaufen …), stoppt der gesamte Burst.
+- Antwortet der Server mit **Rate-Limit (HTTP 429)**, stoppt die betroffene
+  Verbindung von selbst (kein Weiterhämmern).
+- Das lokale Tageslimit wird **einmal pro Burst** gebucht, nicht pro Anfrage.
+- Jeder Lauf schreibt ein **Protokoll** (`--log`, Standard
+  `./xiaomi-unlock-run.log`): Zeitpunkte, Server-Versatz, jede Anfrage und das
+  Ergebnis – gut für die Nachschau.
+
+**Risiko (bewusst gewählt):** Viele parallele Anfragen erhöhen die Chance, aber
+auch das Risiko, dass Xiaomi mit Rate-Limit oder einer kurzen Sperre reagiert
+und der Tagesversuch verfällt. Wer das vermeiden will, nutzt `--single` (genau
+ein exakt getimter Request) oder reduziert `--workers`.
 
 Versand ≠ Ankunft: exakte Ankunft lässt sich nicht garantieren (Netz, DNS,
 Server, Betriebssystem). Das ist eine Schätzung, keine Echtzeit-Garantie.
@@ -188,6 +218,13 @@ Server, Betriebssystem). Das ist eine Schätzung, keine Echtzeit-Garantie.
   anlassen.
 - **„bereits eine Anfrage heute vermerkt“**: Das lokale Tageslimit greift
   (Schutz). Mit `--no-limit` umgehbar, wenn du weißt, was du tust.
+- **Rate-Limit / „Der Server hat die Anfragen begrenzt“ (HTTP 429)**: Der Burst
+  war dem Server zu aggressiv. Reduziere `--workers` (z. B. `--workers 4`) oder
+  nutze `--single`. Das Protokoll (`./xiaomi-unlock-run.log`) zeigt, ab wann die
+  429-Antworten kamen.
+- **Nachschau nach dem Lauf**: In `./xiaomi-unlock-run.log` steht jede Anfrage
+  mit Zeitpunkt (ms relativ zu Mitternacht), gemessenem Server-Versatz und
+  Ergebnis.
 
 ## 7. Dateien
 
@@ -196,6 +233,7 @@ xiaomi_unlock_termux.py   Das Tool (alles in einer Datei)
 selftest.py               Offline-Tests der Kernlogik:  python3 selftest.py
 setup.sh                  Termux-Installationshilfe
 README.md                 Diese Anleitung
+xiaomi-unlock-run.log     Wird beim Lauf angelegt (Protokoll, per --no-log aus)
 ```
 
 ## 8. Credits

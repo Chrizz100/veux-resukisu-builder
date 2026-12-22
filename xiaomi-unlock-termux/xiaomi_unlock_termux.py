@@ -64,6 +64,24 @@ LATENCY_PAUSE_SECONDS = 0.25
 CONNECT_RETRIES = 2
 DEPENDENCIES = ('urllib3', 'ntplib')
 
+# Aggressiver Burst: viele parallele Verbindungen feuern um Mitternacht.
+BURST_WORKERS_DEFAULT = 12
+BURST_WORKERS_MAX = 24
+BURST_PRE_MS = 400          # Feuern beginnt so viele ms VOR dem Ziel
+BURST_POST_MS = 1500        # und endet so viele ms NACH dem Ziel
+BURST_PREWARM_LEAD = 4.0    # Verbindungen so viele Sekunden vor dem Feuern öffnen
+BURST_OFFSET_MIN = 0.75     # Server-Uhr-Versatz erst ab dieser Größe anwenden
+# Ein definitives Tagesergebnis -> den gesamten Burst stoppen.
+BURST_STOP_ALL = {'approved', 'quota', 'blocked', 'expired', 'forbidden',
+                  'parameters', 'csrf', 'deferred'}
+# Welches Ergebnis am aussagekräftigsten zu melden ist (höher = wichtiger).
+BURST_PRIORITY = {
+    'approved': 100, 'quota': 80, 'blocked': 80, 'expired': 70,
+    'forbidden': 60, 'parameters': 60, 'csrf': 60, 'deferred': 55,
+    'cooldown': 50, 'verify': 40, 'uncertain': 30, 'rejected': 20,
+    'connect_failed': 10, 'error': 5,
+}
+
 # ---------------------------------------------------------------------------
 # Übersetzungen / translations
 # ---------------------------------------------------------------------------
@@ -167,6 +185,17 @@ CATALOG = {
         'cancelling': 'Breche ab… ein bereits gestarteter Vorgang kann einige Sekunden brauchen.',
         'result_header': 'ERGEBNIS',
         'device_note': 'Hinweis: Dies war nur die *Autorisierung*. Entsperre das Gerät danach mit Mi Unlock / fastboot.',
+        # Burst / Server-Uhr / Protokoll
+        'burst_mode': 'Aggressiver Burst-Modus: {workers} parallele Verbindungen, Zeitfenster −{pre} … +{post} ms um Mitternacht.',
+        'burst_warn': 'Mehr parallele Anfragen erhöhen die Trefferchance, aber auch das Risiko eines Rate-Limits (HTTP 429) oder einer kurzen Sperre.',
+        'burst_prewarm': 'Öffne {workers} Verbindungen vorab und messe die Server-Uhr…',
+        'burst_fire': 'Burst scharf – warte auf das Zeitfenster und feuere dann parallel.',
+        'burst_summary': 'Burst beendet: {sent} Anfragen gesendet ({kinds}).',
+        'server_clock': 'Server-Uhr gegenüber NTP: {ms} ms Versatz gemessen.',
+        'server_clock_shift': 'Zielzeit um {ms} ms an die Server-Uhr angepasst.',
+        'server_clock_small': 'Versatz klein genug – das Burst-Zeitfenster deckt ihn ab.',
+        'server_clock_none': 'Server-Uhr nicht messbar – es wird die NTP-Zeit genutzt.',
+        'log_to': 'Protokoll dieses Laufs: {path}',
     },
     'en': {
         'deadline': '{day:02d} {month_name}',
@@ -258,6 +287,16 @@ CATALOG = {
         'cancelling': 'Cancelling… an operation already started may take a few seconds.',
         'result_header': 'RESULT',
         'device_note': 'Note: this was only the *authorization*. Unlock the device afterwards with Mi Unlock / fastboot.',
+        'burst_mode': 'Aggressive burst mode: {workers} parallel connections, window −{pre} … +{post} ms around midnight.',
+        'burst_warn': 'More parallel requests raise the hit chance but also the risk of a rate limit (HTTP 429) or a short block.',
+        'burst_prewarm': 'Pre-opening {workers} connections and measuring the server clock…',
+        'burst_fire': 'Burst armed – waiting for the window, then firing in parallel.',
+        'burst_summary': 'Burst finished: {sent} requests sent ({kinds}).',
+        'server_clock': 'Server clock vs NTP: {ms} ms offset measured.',
+        'server_clock_shift': 'Target shifted by {ms} ms to match the server clock.',
+        'server_clock_small': 'Offset small enough – the burst window covers it.',
+        'server_clock_none': 'Server clock not measurable – using NTP time.',
+        'log_to': 'Run log: {path}',
     },
 }
 
@@ -999,6 +1038,238 @@ class MiClient:
 
 
 # ---------------------------------------------------------------------------
+# Aggressiver paralleler Burst um Mitternacht
+# ---------------------------------------------------------------------------
+
+def parse_http_date(value):
+    """Parse an HTTP 'Date' header into a POSIX timestamp (seconds), or None."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.timestamp()
+    except (OverflowError, ValueError, OSError):
+        return None
+
+
+def _signed_ms(seconds):
+    return f'{round(seconds * 1000):+d}'
+
+
+class _BurstResult:
+    """Thread-safe collector: counts outcomes and keeps the most important one."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.outcome = None
+        self.count = 0
+        self.by_kind = {}
+
+    def record(self, outcome):
+        with self._lock:
+            self.count += 1
+            self.by_kind[outcome.kind] = self.by_kind.get(outcome.kind, 0) + 1
+            if (self.outcome is None or BURST_PRIORITY.get(outcome.kind, 0)
+                    > BURST_PRIORITY.get(self.outcome.kind, 0)):
+                self.outcome = outcome
+
+    def describe(self):
+        items = sorted(self.by_kind.items(), key=lambda kv: (-kv[1], kv[0]))
+        return ', '.join(f'{kind}\u00d7{n}' for kind, n in items) or '—'
+
+
+class BurstSender:
+    """A pool of parallel HTTPS connections that fire POST /apply/bl-auth.
+
+    Deliberately separate from MiClient: MiClient keeps the careful single
+    request path (ledger reservation, no replay on an uncertain result). The
+    burst opens many connections and hammers the apply endpoint across a short
+    window around midnight; the local one-per-day ledger entry is handled by the
+    caller, once for the whole burst, not per request.
+    """
+    def __init__(self, credential, workers):
+        import urllib3
+        parsed = urlparse(API_BASE)
+        self.host = parsed.hostname
+        self.base_path = parsed.path
+        self.pool = urllib3.HTTPSConnectionPool(
+            self.host, parsed.port or 443,
+            maxsize=max(workers + 2, 4), block=False, retries=False,
+            timeout=urllib3.Timeout(connect=POST_CONNECT_SECONDS, read=8),
+        )
+        cookie = (f'new_bbs_serviceToken={credential.token};'
+                  'versionCode=500411;versionName=5.4.11;'
+                  f'deviceId={credential.device_id};')
+        self.get_headers = {'Cookie': cookie, 'Accept': 'application/json',
+                            'User-Agent': 'okhttp/4.12.0'}
+        self.post_headers = dict(self.get_headers)
+        self.post_headers['Content-Type'] = 'application/json; charset=utf-8'
+        self.body = b'{"is_retry":true}'
+
+    def warm(self):
+        """Open one pooled connection; return the server 'Date' header, if any."""
+        try:
+            response = self.pool.urlopen(
+                'GET', self.base_path + '/user/bl-switch/state',
+                headers=self.get_headers, redirect=False, retries=False,
+                preload_content=True)
+            date = response.headers.get('Date')
+            response.release_conn()
+            return date
+        except Exception:
+            return None
+
+    def send_once(self):
+        """Fire one apply POST. Returns (Outcome, date_header_or_None)."""
+        try:
+            response = self.pool.urlopen(
+                'POST', self.base_path + '/apply/bl-auth',
+                headers=self.post_headers, body=self.body,
+                redirect=False, retries=False, preload_content=True)
+            status = response.status
+            date = response.headers.get('Date')
+            retry_at = retry_after_timestamp(response.headers.get('Retry-After'), time.time())
+            try:
+                if status == 429 or (status == 503 and retry_at is not None):
+                    return (Outcome('cooldown', text('rate_limit'),
+                                    retry_at=retry_at or time.time() + 60), date)
+                if status == 403:
+                    return Outcome('forbidden', text('forbidden')), date
+                if status != 200:
+                    return Outcome('uncertain', text('http_uncertain', status=status)), date
+                payload = json.loads(response.data.decode('utf-8'))
+                return parse_application(payload), date
+            finally:
+                response.release_conn()
+        except Exception as exc:
+            if connection_never_made(exc):
+                return Outcome('connect_failed', text('connect_failed')), None
+            return Outcome('uncertain', text('network_uncertain')), None
+
+    def close(self):
+        try:
+            self.pool.close()
+        except Exception:
+            pass
+
+
+def _measure_server_offset(sender, clock, cancel, workers, logger):
+    """Open `workers` connections in parallel and estimate (server - our clock).
+
+    The HTTP Date header has one-second resolution, so a single reading is only
+    good to ~1 s. We sample several, take the median, and add 0.5 s to undo the
+    server truncating its clock down to the whole second (a perfectly synced
+    server then reads ~0). Sub-second residual is covered by the burst window,
+    so only a clearly resolvable offset (>= BURST_OFFSET_MIN) is applied.
+    Returns (applied_seconds, measured_seconds_or_None).
+    """
+    samples = []
+    lock = threading.Lock()
+
+    def one():
+        start = clock.now()
+        date = sender.warm()
+        end = clock.now()
+        epoch = parse_http_date(date)
+        if epoch is not None:
+            with lock:
+                samples.append(epoch - (start + end) / 2.0)
+
+    threads = [threading.Thread(target=one, daemon=True) for _ in range(max(workers, 1))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=6.0)
+    if not samples:
+        return 0.0, None
+    samples.sort()
+    measured = samples[len(samples) // 2] + 0.5
+    applied = measured if abs(measured) >= BURST_OFFSET_MIN else 0.0
+    if logger is not None:
+        logger({'op': 'server_offset', 'measured_ms': round(measured * 1000),
+                'applied_ms': round(applied * 1000), 'samples': len(samples)})
+    return applied, measured
+
+
+def dispatch_burst(sender, clock, target, cancel, emit, logger,
+                   workers, lead, pre_ms, post_ms, send=True):
+    """Prewarm, align to the server clock, then fire a parallel burst.
+
+    Returns (Outcome, requests_sent). With send=False (dry run) it walks the
+    whole timing path and the server-clock measurement but sends no apply POST.
+    """
+    if not clock.wait_until(target - BURST_PREWARM_LEAD, cancel):
+        return Outcome('cancelled', text('schedule_cancelled')), 0
+    emit('log', text('burst_prewarm', workers=workers))
+    applied, measured = _measure_server_offset(sender, clock, cancel, workers, logger)
+    if cancel.is_set():
+        return Outcome('cancelled', text('schedule_cancelled')), 0
+    if measured is None:
+        emit('log', text('server_clock_none'))
+    else:
+        emit('log', text('server_clock', ms=_signed_ms(measured)))
+        emit('log', text('server_clock_shift', ms=_signed_ms(applied)) if applied
+             else text('server_clock_small'))
+    center = target - applied
+    lead = min(max(lead, 0.0), MAX_LEAD_SECONDS)
+    fire = center - lead - pre_ms / 1000.0
+    deadline = center + post_ms / 1000.0
+    if logger is not None:
+        logger({'op': 'burst_plan', 'center_offset_ms': round((center - target) * 1000),
+                'fire_in_s': round(fire - clock.now(), 3),
+                'window_ms': round((deadline - fire) * 1000), 'workers': workers,
+                'lead_ms': round(lead * 1000), 'send': bool(send)})
+    if clock.now() >= deadline:
+        return Outcome('finished', text('late')), 0
+    if not send:
+        if not clock.wait_until(fire, cancel):
+            return Outcome('cancelled', text('schedule_cancelled')), 0
+        return Outcome('finished', text('dry_run_done')), 0
+
+    emit('log', text('burst_fire'))
+    result = _BurstResult()
+    stop_all = threading.Event()
+
+    def worker(index):
+        if not clock.wait_until(fire, cancel):
+            return
+        while not stop_all.is_set() and not cancel.is_set() and clock.now() < deadline:
+            outcome, _date = sender.send_once()
+            result.record(outcome)
+            if logger is not None:
+                logger({'op': 'burst_send', 'worker': index, 'kind': outcome.kind,
+                        't_ms': round((clock.now() - center) * 1000)})
+            if outcome.kind in BURST_STOP_ALL:
+                stop_all.set()
+                break
+            if outcome.kind == 'cooldown':
+                break  # this connection is rate-limited; stop hammering it
+
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True, name=f'burst-{i}')
+               for i in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=max(1.0, deadline - clock.now() + 5.0))
+
+    emit('log', text('burst_summary', sent=result.count, kinds=result.describe()))
+    if logger is not None:
+        logger({'op': 'burst_done', 'sent': result.count, 'by_kind': result.by_kind,
+                'best': result.outcome.kind if result.outcome is not None else None})
+    if result.outcome is not None:
+        return result.outcome, result.count
+    if cancel.is_set():
+        return Outcome('cancelled', text('schedule_cancelled')), result.count
+    return Outcome('finished', text('late')), result.count
+
+
+# ---------------------------------------------------------------------------
 # Uhr / NTP
 # ---------------------------------------------------------------------------
 
@@ -1104,11 +1375,12 @@ def next_midnight(timestamp):
 
 
 # ---------------------------------------------------------------------------
-# Kernablauf: ein POST um Mitternacht, mit Vorbereitung und ohne Replay
+# Kernablauf: Resync + Latenz + Statusprüfung, dann entweder ein einzelner,
+# vorbereiteter POST ohne Replay – oder (bei dispatch=) der parallele Burst.
 # ---------------------------------------------------------------------------
 
 def run_batch(client, credential, clock, target, count, cancel, emit,
-              resynchronize=None, lead=None):
+              resynchronize=None, lead=None, dispatch=None):
     if type(count) is not int or not 1 <= count <= MAX_ATTEMPTS:
         raise ValueError(render(text('choose_count')))
     if resynchronize is not None:
@@ -1155,6 +1427,11 @@ def run_batch(client, credential, clock, target, count, cancel, emit,
         return Outcome('finished', text('prepare_late'))
     emit('diagnostic', {'operation': 'lead', 'lead_ms': round(lead * 1000)})
     emit('log', text('lead', ms=round(lead * 1000)))
+    if dispatch is not None:
+        # Aggressiver Burst statt des Einzel-Dispatchs: run_batch hat bis hier
+        # neu synchronisiert, die Latenz gemessen und den Status als 'ready'
+        # bestätigt; den eigentlichen parallelen Beschuss übernimmt der Callback.
+        return dispatch(target, lead)
     prepare = getattr(client, 'prepare_application', None)
     if prepare is not None:
         guard = prepare(credential, target, cancel=cancel, lead=lead)
@@ -1364,6 +1641,18 @@ def build_parser():
                    help=f'So viele ms vor Mitternacht senden (0–{int(MAX_LEAD_SECONDS * 1000)}); Standard: automatisch gemessen.')
     p.add_argument('--no-limit', action='store_true',
                    help='Lokales 1-Anfrage-pro-Tag-Limit deaktivieren (auf eigene Verantwortung).')
+    p.add_argument('--workers', type=int, default=BURST_WORKERS_DEFAULT, metavar='N',
+                   help=f'Aggressiver Burst: so viele parallele Verbindungen um Mitternacht '
+                        f'(1 = klassischer Einzelversuch; max. {BURST_WORKERS_MAX}; Standard {BURST_WORKERS_DEFAULT}).')
+    p.add_argument('--single', action='store_true',
+                   help='Nur EINEN exakt getimten Request senden (wie --workers 1).')
+    p.add_argument('--pre-ms', type=float, default=BURST_PRE_MS, metavar='MS',
+                   help=f'Burst: so viele ms VOR Mitternacht zu feuern beginnen (Standard {int(BURST_PRE_MS)}).')
+    p.add_argument('--post-ms', type=float, default=BURST_POST_MS, metavar='MS',
+                   help=f'Burst: so viele ms NACH Mitternacht weiterfeuern (Standard {int(BURST_POST_MS)}).')
+    p.add_argument('--log', default=None, metavar='PFAD',
+                   help='Protokolldatei (JSON-Zeilen). Standard: ./xiaomi-unlock-run.log.')
+    p.add_argument('--no-log', action='store_true', help='Keine Protokolldatei schreiben.')
     p.add_argument('--decode', action='store_true',
                    help='Token URL-dekodieren (%%3D->=). Standard: AUS – der Browser-Cookie wird '
                         'normalerweise unverändert gesendet, so wie die funktionierenden Tools es tun.')
@@ -1400,6 +1689,15 @@ def main(argv=None):
     if args.days < 1 or args.days > 30:
         print('--days muss zwischen 1 und 30 liegen.')
         return 2
+    if args.single:
+        args.workers = 1
+    if args.workers < 1 or args.workers > BURST_WORKERS_MAX:
+        print(f'--workers muss zwischen 1 und {BURST_WORKERS_MAX} liegen.')
+        return 2
+    for _name, _value in (('--pre-ms', args.pre_ms), ('--post-ms', args.post_ms)):
+        if not _finite_number(_value) or _value < 0 or _value > 60000:
+            print(f'{_name} muss zwischen 0 und 60000 liegen.')
+            return 2
     if missing:
         print(render(text('dep_missing', names=', '.join(missing))))
         print(render(text('dep_install', names=' '.join(missing))))
@@ -1450,7 +1748,35 @@ def main(argv=None):
         cancel.set()
     signal.signal(signal.SIGINT, handle_sigint)
 
-    trace = (lambda d: emit('diagnostic', d)) if args.verbose else None
+    log_handle = None
+    if not args.no_log:
+        log_path = Path(args.log) if args.log else Path.cwd() / 'xiaomi-unlock-run.log'
+        try:
+            log_handle = open(log_path, 'a', encoding='utf-8')
+            emit('info', text('log_to', path=str(log_path)))
+        except OSError:
+            log_handle = None
+
+    def logit(record):
+        if log_handle is None:
+            return
+        try:
+            log_handle.write(json.dumps({'ts': round(time.time(), 3), **record},
+                                        ensure_ascii=False) + '\n')
+            log_handle.flush()
+        except Exception:
+            pass
+
+    logit({'op': 'start', 'version': APP_VERSION, 'workers': args.workers,
+           'dry_run': bool(args.dry_run), 'lang': args.lang})
+
+    def trace(record):
+        if args.verbose:
+            emit('diagnostic', record)
+        logit(record)
+    if not args.verbose and log_handle is None:
+        trace = None
+
     client = MiClient(ledger=ledger, trace=trace, dry_run=args.dry_run)
     credential = Credential(token)
 
@@ -1510,9 +1836,57 @@ def main(argv=None):
         resync = synchronize_clock if remaining > 150 else None
         lead = None if args.lead_ms is None else min(max(args.lead_ms / 1000.0, 0.0), MAX_LEAD_SECONDS)
 
+        dispatch = None
+        if args.workers > 1:
+            print()
+            print(f'{palette.yellow}{render(text("burst_mode", workers=args.workers, pre=int(args.pre_ms), post=int(args.post_ms)))}{palette.reset}')
+            print(f'{palette.dim}{render(text("burst_warn"))}{palette.reset}')
+            print()
+
+            def dispatch(target_ts, measured_lead):
+                reserve_at = None
+                if ledger is not None and credential.account_id:
+                    guard = ledger.reserve(credential.account_id, clock.now(), target=target_ts)
+                    if guard is not None:
+                        return guard
+                    reserve_at = clock.now()
+                sender = BurstSender(credential, args.workers)
+                try:
+                    result, sent = dispatch_burst(
+                        sender, clock, target_ts, cancel, emit, logit,
+                        workers=args.workers, lead=measured_lead or 0.0,
+                        pre_ms=args.pre_ms, post_ms=args.post_ms,
+                        send=not args.dry_run)
+                finally:
+                    sender.close()
+                # Bei unsicherem Ausgang einmal den Status nachschlagen –
+                # vielleicht wurde die Anfrage doch angenommen.
+                if (result.kind in {'verify', 'uncertain'} and sent
+                        and not cancel.is_set()):
+                    try:
+                        confirmed = client.status(credential)
+                    except UserError:
+                        confirmed = None
+                    if confirmed is not None and confirmed.kind == 'approved':
+                        result = confirmed
+                if ledger is not None and reserve_at is not None:
+                    # Only count the Beijing day as used if a request actually
+                    # reached the server. If nothing was sent, or every attempt
+                    # failed to connect (best outcome 'connect_failed'), free the
+                    # local slot so the user may try again.
+                    reached_server = sent > 0 and result.kind != 'connect_failed'
+                    try:
+                        if reached_server:
+                            ledger.remember(credential.account_id, result, clock.now())
+                        else:
+                            ledger.release(credential.account_id, target_ts, reserve_at)
+                    except UserError:
+                        pass
+                return result
+
         with TermuxWakeLock(emit):
             outcome = run_batch(client, credential, clock, target, MAX_ATTEMPTS, cancel, emit,
-                                resynchronize=resync, lead=lead)
+                                resynchronize=resync, lead=lead, dispatch=dispatch)
 
         # 6) Ergebnis
         print()
@@ -1537,6 +1911,12 @@ def main(argv=None):
     finally:
         client.close()
         lock.close()
+        if log_handle is not None:
+            try:
+                logit({'op': 'end', 'rc': rc})
+                log_handle.close()
+            except Exception:
+                pass
     return rc
 
 

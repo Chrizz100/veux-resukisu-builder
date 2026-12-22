@@ -344,5 +344,193 @@ class DryRunTests(unittest.TestCase):
         self.assertIn('TEST', app.render(out.message).upper())
 
 
+# ---------------------------------------------------------------------------
+# Aggressiver Burst
+# ---------------------------------------------------------------------------
+
+class FakeBurstSender:
+    """Stand-in for BurstSender: no sockets, scripted outcomes."""
+    def __init__(self, script=None, default='rejected', date=None):
+        self.script = list(script or [])
+        self.default = default
+        self.date = date
+        self.calls = 0
+        self._lock = threading.Lock()
+
+    def warm(self):
+        return self.date
+
+    def send_once(self):
+        with self._lock:
+            self.calls += 1
+            kind = self.script.pop(0) if self.script else self.default
+        return app.Outcome(kind, kind), self.date
+
+    def close(self):
+        pass
+
+
+class _FixedClock:
+    def __init__(self, t=1700000000.0):
+        self.t = t
+
+    def now(self):
+        return self.t
+
+    def wait_until(self, target, cancel):
+        return not cancel.is_set()
+
+
+class HttpDateTests(unittest.TestCase):
+    def test_parses_rfc1123(self):
+        from email.utils import formatdate
+        epoch = 1700000000
+        self.assertAlmostEqual(app.parse_http_date(formatdate(epoch, usegmt=True)),
+                               float(epoch), places=3)
+
+    def test_rejects_junk(self):
+        self.assertIsNone(app.parse_http_date('not a date'))
+        self.assertIsNone(app.parse_http_date(None))
+        self.assertIsNone(app.parse_http_date(''))
+
+
+class BurstResultTests(unittest.TestCase):
+    def test_keeps_most_important(self):
+        r = app._BurstResult()
+        for kind in ('rejected', 'uncertain', 'rejected', 'quota', 'rejected'):
+            r.record(app.Outcome(kind, kind))
+        self.assertEqual(r.outcome.kind, 'quota')
+        self.assertEqual(r.count, 5)
+        self.assertEqual(r.by_kind['rejected'], 3)
+
+    def test_approved_beats_quota(self):
+        r = app._BurstResult()
+        r.record(app.Outcome('quota', 'q'))
+        r.record(app.Outcome('approved', 'a'))
+        self.assertEqual(r.outcome.kind, 'approved')
+
+
+class ServerOffsetTests(unittest.TestCase):
+    def test_measures_and_corrects_truncation(self):
+        from email.utils import formatdate
+        base = 1700000000.0
+        sender = FakeBurstSender(date=formatdate(int(base + 3), usegmt=True))
+        applied, measured = app._measure_server_offset(
+            sender, _FixedClock(base), threading.Event(), 3, None)
+        self.assertAlmostEqual(measured, 3.5, delta=0.01)
+        self.assertAlmostEqual(applied, 3.5, delta=0.01)
+
+    def test_small_offset_is_ignored(self):
+        from email.utils import formatdate
+        base = 1700000000.0
+        sender = FakeBurstSender(date=formatdate(int(base), usegmt=True))
+        applied, measured = app._measure_server_offset(
+            sender, _FixedClock(base), threading.Event(), 3, None)
+        self.assertAlmostEqual(measured, 0.5, delta=0.01)
+        self.assertEqual(applied, 0.0)
+
+    def test_no_date_header(self):
+        sender = FakeBurstSender(date=None)
+        applied, measured = app._measure_server_offset(
+            sender, _FixedClock(), threading.Event(), 2, None)
+        self.assertEqual(applied, 0.0)
+        self.assertIsNone(measured)
+
+
+class BurstDispatchTests(unittest.TestCase):
+    def test_stops_on_approved(self):
+        clock = app.SyncedClock(time.time())
+        target = clock.now() + 0.3
+        sender = FakeBurstSender(script=['rejected', 'rejected', 'approved'])
+        _, emit = collect()
+        outcome, sent = app.dispatch_burst(sender, clock, target, threading.Event(),
+                                           emit, None, workers=3, lead=0.0,
+                                           pre_ms=60, post_ms=150, send=True)
+        self.assertEqual(outcome.kind, 'approved')
+        self.assertGreaterEqual(sent, 3)
+
+    def test_rejected_window_finishes(self):
+        clock = app.SyncedClock(time.time())
+        target = clock.now() + 0.3
+        sender = FakeBurstSender(default='rejected')
+        _, emit = collect()
+        outcome, sent = app.dispatch_burst(sender, clock, target, threading.Event(),
+                                           emit, None, workers=2, lead=0.0,
+                                           pre_ms=40, post_ms=120, send=True)
+        self.assertIn(outcome.kind, ('rejected', 'finished'))
+        self.assertGreater(sent, 0)
+
+    def test_dry_run_sends_nothing(self):
+        clock = app.SyncedClock(time.time())
+        target = clock.now() + 0.3
+        sender = FakeBurstSender(default='rejected')
+        _, emit = collect()
+        outcome, sent = app.dispatch_burst(sender, clock, target, threading.Event(),
+                                           emit, None, workers=2, lead=0.0,
+                                           pre_ms=40, post_ms=120, send=False)
+        self.assertEqual(sent, 0)
+        self.assertEqual(outcome.kind, 'finished')
+        self.assertEqual(sender.calls, 0)
+
+    def test_cooldown_stops_that_worker_only(self):
+        clock = app.SyncedClock(time.time())
+        target = clock.now() + 0.3
+        # every send is a 429 -> each worker fires exactly once then backs off
+        sender = FakeBurstSender(default='cooldown')
+        _, emit = collect()
+        outcome, sent = app.dispatch_burst(sender, clock, target, threading.Event(),
+                                           emit, None, workers=3, lead=0.0,
+                                           pre_ms=40, post_ms=300, send=True)
+        self.assertEqual(outcome.kind, 'cooldown')
+        self.assertEqual(sent, 3)  # one per worker, no hammering after 429
+
+    def test_cancel_before_fire(self):
+        clock = app.SyncedClock(time.time())
+        target = clock.now() + 5.0
+        cancel = threading.Event()
+        cancel.set()
+        sender = FakeBurstSender(default='rejected')
+        _, emit = collect()
+        outcome, sent = app.dispatch_burst(sender, clock, target, cancel,
+                                           emit, None, workers=2, lead=0.0,
+                                           pre_ms=40, post_ms=120, send=True)
+        self.assertEqual(outcome.kind, 'cancelled')
+        self.assertEqual(sent, 0)
+
+
+class RunBatchDispatchTests(unittest.TestCase):
+    def test_ready_calls_dispatch(self):
+        target = 1_000_000.0
+        clock = FakeClock(target - 3600)
+        client = FakeClient(state='ready')
+        _, emit = collect()
+        seen = {}
+
+        def dispatch(when, lead):
+            seen['when'] = when
+            seen['lead'] = lead
+            return app.Outcome('approved', 'ok')
+
+        outcome = app.run_batch(client, app.Credential('toktoktoktok'), clock, target,
+                                1, threading.Event(), emit, resynchronize=None,
+                                lead=0.0, dispatch=dispatch)
+        self.assertEqual(outcome.kind, 'approved')
+        self.assertEqual(seen['when'], target)
+        self.assertEqual(seen['lead'], 0.0)
+
+    def test_blocked_status_skips_dispatch(self):
+        target = 1_000_000.0
+        clock = FakeClock(target - 3600)
+        client = FakeClient(state='blocked')
+        _, emit = collect()
+        called = []
+        outcome = app.run_batch(
+            client, app.Credential('toktoktoktok'), clock, target, 1,
+            threading.Event(), emit, resynchronize=None, lead=0.0,
+            dispatch=lambda when, lead: called.append(1) or app.Outcome('approved', 'x'))
+        self.assertEqual(outcome.kind, 'blocked')
+        self.assertFalse(called)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
