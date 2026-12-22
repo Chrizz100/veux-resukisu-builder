@@ -472,6 +472,33 @@ class BurstDispatchTests(unittest.TestCase):
         self.assertEqual(outcome.kind, 'finished')
         self.assertEqual(sender.calls, 0)
 
+    def test_quota_keeps_firing_through_window(self):
+        # Regression: before the midnight reset the server reports the previous
+        # day's full quota. The burst must NOT stop on the first 'quota' or it
+        # misses the real opening -> keep firing the whole window.
+        clock = app.SyncedClock(time.time())
+        target = clock.now() + 0.3
+        sender = FakeBurstSender(default='quota')
+        _, emit = collect()
+        outcome, sent = app.dispatch_burst(sender, clock, target, threading.Event(),
+                                           emit, None, workers=2, lead=0.0,
+                                           pre_ms=50, post_ms=200, send=True)
+        self.assertEqual(outcome.kind, 'quota')
+        self.assertGreater(sent, 2)  # did not stop on the first quota
+
+    def test_terminal_after_reset_stops(self):
+        # A genuinely terminal code (expired) fired AFTER the reset stops the
+        # burst via the center gate.
+        clock = app.SyncedClock(time.time())
+        target = clock.now() + 0.2
+        sender = FakeBurstSender(default='expired')
+        _, emit = collect()
+        outcome, sent = app.dispatch_burst(sender, clock, target, threading.Event(),
+                                           emit, None, workers=2, lead=0.0,
+                                           pre_ms=0, post_ms=400, send=True)
+        self.assertEqual(outcome.kind, 'expired')
+        self.assertGreater(sent, 0)
+
     def test_cooldown_stops_that_worker_only(self):
         clock = app.SyncedClock(time.time())
         target = clock.now() + 0.3

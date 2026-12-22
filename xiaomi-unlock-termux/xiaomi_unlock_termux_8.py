@@ -71,9 +71,12 @@ BURST_PRE_MS = 400          # Feuern beginnt so viele ms VOR dem Ziel
 BURST_POST_MS = 1500        # und endet so viele ms NACH dem Ziel
 BURST_PREWARM_LEAD = 4.0    # Verbindungen so viele Sekunden vor dem Feuern öffnen
 BURST_OFFSET_MIN = 0.75     # Server-Uhr-Versatz erst ab dieser Größe anwenden
-# Ein definitives Tagesergebnis -> den gesamten Burst stoppen.
-BURST_STOP_ALL = {'approved', 'quota', 'blocked', 'expired', 'forbidden',
-                  'parameters', 'csrf', 'deferred'}
+# Ergebnisse, die den GANZEN Burst stoppen – aber erst AB Mitternacht (die
+# Zeit-Schranke steckt in dispatch_burst). 'quota', 'blocked' und 'deferred'
+# stehen hier BEWUSST nicht: Vor dem Reset meldet der Server noch das (volle)
+# Kontingent des Vortags; ein Stopp darauf würde das eigentliche Öffnungs-
+# fenster um Mitternacht verpassen. Nur ein echter Erfolg stoppt auch davor.
+BURST_STOP_ALL = {'approved', 'expired', 'forbidden', 'parameters', 'csrf'}
 # Welches Ergebnis am aussagekräftigsten zu melden ist (höher = wichtiger).
 BURST_PRIORITY = {
     'approved': 100, 'quota': 80, 'blocked': 80, 'expired': 70,
@@ -1245,7 +1248,14 @@ def dispatch_burst(sender, clock, target, cancel, emit, logger,
             if logger is not None:
                 logger({'op': 'burst_send', 'worker': index, 'kind': outcome.kind,
                         't_ms': round((clock.now() - center) * 1000)})
-            if outcome.kind in BURST_STOP_ALL:
+            # Ein Erfolg stoppt den Burst sofort. Jedes andere definitive
+            # Ergebnis zählt erst AB dem Reset (center) – davor ist z. B.
+            # 'quota' nur das noch volle Kontingent des Vortags, und ein
+            # vorzeitiger Stopp würde das Öffnungsfenster verpassen.
+            if outcome.kind == 'approved':
+                stop_all.set()
+                break
+            if clock.now() >= center and outcome.kind in BURST_STOP_ALL:
                 stop_all.set()
                 break
             if outcome.kind == 'cooldown':

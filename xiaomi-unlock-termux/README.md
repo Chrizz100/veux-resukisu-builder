@@ -190,8 +190,11 @@ wiederholt die Autorisierungsanfrage ab – von ~400 ms **vor** (`--pre-ms`) bis
 ~1500 ms **nach** dem Ziel (`--post-ms`). Das überdeckt die verbleibende
 Server-Uhr-Unsicherheit und maximiert die Trefferchance.
 
-- Sobald eine Antwort **definitiv** ist (genehmigt, Kontingent voll, gesperrt,
-  Sitzung abgelaufen …), stoppt der gesamte Burst.
+- **Nur ein Erfolg** (genehmigt) stoppt den Burst vor Mitternacht. „Kontingent
+  voll" kurz vor 00:00 ist noch das Kontingent des **Vortags** – der Burst
+  feuert deshalb bewusst **durch** Mitternacht weiter, bis ein Slot aufgeht oder
+  das Fenster endet. Erst **ab** dem Reset zählen „voll/gesperrt/abgelaufen" als
+  endgültig und beenden den Burst.
 - Antwortet der Server mit **Rate-Limit (HTTP 429)**, stoppt die betroffene
   Verbindung von selbst (kein Weiterhämmern).
 - Das lokale Tageslimit wird **einmal pro Burst** gebucht, nicht pro Anfrage.
