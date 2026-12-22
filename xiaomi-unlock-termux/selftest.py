@@ -559,5 +559,26 @@ class RunBatchDispatchTests(unittest.TestCase):
         self.assertFalse(called)
 
 
+class BurstSenderConfigTests(unittest.TestCase):
+    def test_short_read_timeout(self):
+        sender = app.BurstSender(app.Credential('tok'), 8)
+        try:
+            self.assertEqual(sender.pool.timeout.read_timeout, app.BURST_READ_SECONDS)
+            self.assertLessEqual(app.BURST_READ_SECONDS, 3.0)
+        finally:
+            sender.close()
+
+    def test_cookie_header_carries_token(self):
+        sender = app.BurstSender(app.Credential('MYTOKEN', device_id='DEAD' * 10), 4)
+        try:
+            self.assertIn('new_bbs_serviceToken=MYTOKEN', sender.post_headers['Cookie'])
+            self.assertIn('deviceId=DEAD', sender.post_headers['Cookie'])
+            self.assertEqual(sender.post_headers['Content-Type'],
+                             'application/json; charset=utf-8')
+            self.assertEqual(sender.body, b'{"is_retry":true}')
+        finally:
+            sender.close()
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

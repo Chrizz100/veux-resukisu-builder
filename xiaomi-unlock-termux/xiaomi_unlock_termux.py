@@ -71,6 +71,9 @@ BURST_PRE_MS = 400          # Feuern beginnt so viele ms VOR dem Ziel
 BURST_POST_MS = 1500        # und endet so viele ms NACH dem Ziel
 BURST_PREWARM_LEAD = 4.0    # Verbindungen so viele Sekunden vor dem Feuern öffnen
 BURST_OFFSET_MIN = 0.75     # Server-Uhr-Versatz erst ab dieser Größe anwenden
+BURST_READ_SECONDS = 1.5    # Hängende Anfrage im Burst nach so vielen s abbrechen
+                            # (um Mitternacht ist der Server zäh: lieber eine
+                            #  frische feuern, als 6 s auf eine zu warten)
 # Ergebnisse, die den GANZEN Burst stoppen – aber erst AB Mitternacht (die
 # Zeit-Schranke steckt in dispatch_burst). 'quota', 'blocked' und 'deferred'
 # stehen hier BEWUSST nicht: Vor dem Reset meldet der Server noch das (volle)
@@ -1104,7 +1107,7 @@ class BurstSender:
         self.pool = urllib3.HTTPSConnectionPool(
             self.host, parsed.port or 443,
             maxsize=max(workers + 2, 4), block=False, retries=False,
-            timeout=urllib3.Timeout(connect=POST_CONNECT_SECONDS, read=8),
+            timeout=urllib3.Timeout(connect=POST_CONNECT_SECONDS, read=BURST_READ_SECONDS),
         )
         cookie = (f'new_bbs_serviceToken={credential.token};'
                   'versionCode=500411;versionName=5.4.11;'
@@ -1869,10 +1872,11 @@ def main(argv=None):
                         send=not args.dry_run)
                 finally:
                     sender.close()
-                # Bei unsicherem Ausgang einmal den Status nachschlagen –
-                # vielleicht wurde die Anfrage doch angenommen.
-                if (result.kind in {'verify', 'uncertain'} and sent
-                        and not cancel.is_set()):
+                # Am Ende einmal den Status nachschlagen, wenn nicht ohnehin
+                # schon 'approved': Eine wegen des kurzen Lese-Timeouts
+                # abgebrochene Anfrage (-> 'uncertain') kann serverseitig doch
+                # genehmigt worden sein; der Status zeigt das dann an.
+                if result.kind != 'approved' and sent and not cancel.is_set():
                     try:
                         confirmed = client.status(credential)
                     except UserError:

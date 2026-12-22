@@ -197,6 +197,11 @@ Server-Uhr-Unsicherheit und maximiert die Trefferchance.
   endgültig und beenden den Burst.
 - Antwortet der Server mit **Rate-Limit (HTTP 429)**, stoppt die betroffene
   Verbindung von selbst (kein Weiterhämmern).
+- Um Mitternacht ist Xiaomis Server oft **zäh** (Antworten dauern Sekunden).
+  Eine Anfrage, die länger als ~1,5 s hängt, wird **abgebrochen** und durch eine
+  frische ersetzt, statt die Verbindung zu blockieren. Zum Schluss prüft das
+  Tool noch einmal den Status – falls eine abgebrochene Anfrage doch genehmigt
+  wurde.
 - Das lokale Tageslimit wird **einmal pro Burst** gebucht, nicht pro Anfrage.
 - Jeder Lauf schreibt ein **Protokoll** (`--log`, Standard
   `./xiaomi-unlock-run.log`): Zeitpunkte, Server-Versatz, jede Anfrage und das
