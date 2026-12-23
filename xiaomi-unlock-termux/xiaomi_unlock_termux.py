@@ -44,7 +44,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
-APP_VERSION = '1.1-termux'
+APP_VERSION = '1.2-termux'
 COMMUNITY_URL = 'https://new.c.mi.com/global'
 API_BASE = 'https://sgp-api.buy.mi.com/bbs/api/global'
 BEIJING = timezone(timedelta(hours=8))
@@ -71,9 +71,15 @@ BURST_PRE_MS = 400          # Feuern beginnt so viele ms VOR dem Ziel
 BURST_POST_MS = 1500        # und endet so viele ms NACH dem Ziel
 BURST_PREWARM_LEAD = 4.0    # Verbindungen so viele Sekunden vor dem Feuern öffnen
 BURST_OFFSET_MIN = 0.75     # Server-Uhr-Versatz erst ab dieser Größe anwenden
-BURST_READ_SECONDS = 1.5    # Hängende Anfrage im Burst nach so vielen s abbrechen
-                            # (um Mitternacht ist der Server zäh: lieber eine
-                            #  frische feuern, als 6 s auf eine zu warten)
+BURST_READ_SECONDS = 3.0    # Hängende Anfrage im Burst nach so vielen s abbrechen.
+                            # Um Mitternacht ist der Server zäh; 3 s reichen, um
+                            # eine echte Antwort (quota/approved) zu lesen, statt
+                            # alles als 'uncertain' abzuschneiden – aber nicht so
+                            # lang, dass ein Worker 6 s an einer Anfrage klebt.
+BURST_SPREAD_MS = 500       # Worker-Starts über so viele ms staffeln, damit die
+                            # Anfragen zu verschiedenen Zeiten rund um den Reset
+                            # ankommen (deckt die Server-Uhr-Unsicherheit ab,
+                            # statt dass alle denselben Moment treffen).
 # Ergebnisse, die den GANZEN Burst stoppen – aber erst AB Mitternacht (die
 # Zeit-Schranke steckt in dispatch_burst). 'quota', 'blocked' und 'deferred'
 # stehen hier BEWUSST nicht: Vor dem Reset meldet der Server noch das (volle)
@@ -1226,10 +1232,16 @@ def dispatch_burst(sender, clock, target, cancel, emit, logger,
     lead = min(max(lead, 0.0), MAX_LEAD_SECONDS)
     fire = center - lead - pre_ms / 1000.0
     deadline = center + post_ms / 1000.0
+    # Worker-Starts über das Fenster staffeln (aber höchstens über die halbe
+    # Fensterbreite), damit die Anfragen zu verschiedenen Zeiten rund um den
+    # unsicheren Reset ankommen, statt alle denselben Moment zu treffen.
+    spread = min(BURST_SPREAD_MS / 1000.0, max(0.0, (deadline - fire) * 0.5))
+    step = spread / max(workers - 1, 1)
     if logger is not None:
         logger({'op': 'burst_plan', 'center_offset_ms': round((center - target) * 1000),
                 'fire_in_s': round(fire - clock.now(), 3),
                 'window_ms': round((deadline - fire) * 1000), 'workers': workers,
+                'spread_ms': round(spread * 1000), 'read_s': BURST_READ_SECONDS,
                 'lead_ms': round(lead * 1000), 'send': bool(send)})
     if clock.now() >= deadline:
         return Outcome('finished', text('late')), 0
@@ -1243,7 +1255,7 @@ def dispatch_burst(sender, clock, target, cancel, emit, logger,
     stop_all = threading.Event()
 
     def worker(index):
-        if not clock.wait_until(fire, cancel):
+        if not clock.wait_until(fire + index * step, cancel):
             return
         while not stop_all.is_set() and not cancel.is_set() and clock.now() < deadline:
             outcome, _date = sender.send_once()

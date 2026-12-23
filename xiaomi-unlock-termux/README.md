@@ -197,8 +197,12 @@ Server-Uhr-Unsicherheit und maximiert die Trefferchance.
   endgültig und beenden den Burst.
 - Antwortet der Server mit **Rate-Limit (HTTP 429)**, stoppt die betroffene
   Verbindung von selbst (kein Weiterhämmern).
+- Die Worker-Starts werden über ~500 ms **gestaffelt**, damit die Anfragen zu
+  *verschiedenen* Zeiten rund um den (auf wenige hundert ms unsicheren) Reset
+  ankommen – statt dass alle denselben Moment treffen und gemeinsam daneben
+  liegen.
 - Um Mitternacht ist Xiaomis Server oft **zäh** (Antworten dauern Sekunden).
-  Eine Anfrage, die länger als ~1,5 s hängt, wird **abgebrochen** und durch eine
+  Eine Anfrage, die länger als ~3 s hängt, wird **abgebrochen** und durch eine
   frische ersetzt, statt die Verbindung zu blockieren. Zum Schluss prüft das
   Tool noch einmal den Status – falls eine abgebrochene Anfrage doch genehmigt
   wurde.
