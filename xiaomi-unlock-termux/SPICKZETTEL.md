@@ -48,7 +48,7 @@ python3 xiaomi_unlock_termux.py --dry-run --target-in 120 --token "test" --verbo
 nano cookies.json        # JSON einfügen, Strg+O, Enter, Strg+X
 python3 xiaomi_unlock_termux.py --check-only --cookies-json cookies.json   # "bereit"?
 tmux new -s unlock
-python3 xiaomi_unlock_termux.py --cookies-json cookies.json --precise-clock   # starten (VPS!)
+python3 xiaomi_unlock_termux.py --cookies-json cookies.json   # starten (präzise Uhr ist Standard an)
 # abkoppeln: Strg+B, dann D     | zurück: tmux attach -t unlock
 ```
 **Danach:**
@@ -62,7 +62,7 @@ Server danach im Vultr-Dashboard **Destroy** (stoppt Kosten).
 ## Dateien
 - `xiaomi_unlock_termux_8.py` → 8 Worker (sicherer, Banner `v1.3-termux-8w`)
 - `xiaomi_unlock_termux.py` → 12 Worker (mehr Druck, Banner `v1.3-termux`)
-- Auf dem **VPS** zusätzlich `--precise-clock` anhängen (nur dort sinnvoll).
+- **Präzise Server-Uhr ist jetzt Standard an** (greift nur auf dem VPS; abschalten mit `--no-precise-clock`).
 
 ## Fehler
 - **„Token abgelaufen" / 100004** → neuen Token holen (ist abgelaufen oder abgeschnitten).

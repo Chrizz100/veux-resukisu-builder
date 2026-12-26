@@ -159,7 +159,8 @@ Alle Optionen:
 | `--single` | Nur **einen** exakt getimten Request senden (wie `--workers 1`). |
 | `--pre-ms MS` | Burst beginnt so viele ms **vor** Mitternacht zu feuern (Standard 400). |
 | `--post-ms MS` | Burst feuert so viele ms **nach** Mitternacht weiter (Standard 1500). |
-| `--precise-clock` | Server-Uhr **millisekundengenau** abtasten (nur sinnvoll mit sehr niedriger Latenz, z. B. VPS nahe Singapur; sonst automatischer Rückfall auf die grobe Messung). |
+| `--precise-clock` | Server-Uhr **millisekundengenau** abtasten (**Standard: an**). Nur mit sehr niedriger Latenz wirksam (z. B. VPS nahe Singapur); sonst automatischer Rückfall auf die grobe Messung. |
+| `--no-precise-clock` | Die präzise Messung abschalten (nur die grobe `Date`-Messung nutzen). |
 | `--log PFAD` | Protokolldatei (JSON-Zeilen). Standard: `./xiaomi-unlock-run.log`. |
 | `--no-log` | Keine Protokolldatei schreiben. |
 | `--lang de\|en` | Sprache (Standard: `de`). |
@@ -181,12 +182,13 @@ Alternativ per Umgebungsvariable: `export XIAOMI_TOKEN="DEIN_TOKEN"`.
   aus dem `Date`-Antwort-Header die **Server-Uhr** von Xiaomi gegen die NTP-Zeit.
   Weicht sie deutlich ab (≥ 0,75 s), wird das Ziel entsprechend verschoben –
   denn das Kontingent öffnet nach *Xiaomis* Uhr, nicht nach NTP.
-- Mit `--precise-clock` wird die Server-Uhr vorab **feiner** bestimmt: das Tool
-  tastet rund 2 s lang den `Date`-Header ab und findet die genauen Momente, in
-  denen die Server-Sekunde umspringt – das pinnt den Versatz auf ~±20 ms statt
-  der groben 1-s-Auflösung. Das funktioniert nur, wenn die Antworten **deutlich
-  schneller als 1 s** kommen (also auf einem VPS nahe dem Server); sonst fällt
-  es automatisch auf die grobe Schätzung zurück.
+- **Standardmäßig** (abschaltbar mit `--no-precise-clock`) wird die Server-Uhr
+  vorab zusätzlich **feiner** bestimmt: das Tool tastet rund 2 s lang den
+  `Date`-Header ab und findet die genauen Momente, in denen die Server-Sekunde
+  umspringt – das pinnt den Versatz auf ~±20 ms statt der groben 1-s-Auflösung.
+  Das greift nur, wenn die Antworten **deutlich schneller als 1 s** kommen (also
+  auf einem VPS nahe dem Server); auf dem Handy fällt es automatisch auf die
+  grobe Schätzung zurück, ohne zu stören.
 
 ### Aggressiver Burst (Standard)
 

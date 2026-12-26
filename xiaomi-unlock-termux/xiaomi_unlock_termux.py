@@ -1748,9 +1748,12 @@ def build_parser():
                    help=f'Burst: so viele ms VOR Mitternacht zu feuern beginnen (Standard {int(BURST_PRE_MS)}).')
     p.add_argument('--post-ms', type=float, default=BURST_POST_MS, metavar='MS',
                    help=f'Burst: so viele ms NACH Mitternacht weiterfeuern (Standard {int(BURST_POST_MS)}).')
-    p.add_argument('--precise-clock', action='store_true',
-                   help='Server-Uhr millisekundengenau abtasten (nur sinnvoll mit sehr '
-                        'niedriger Latenz, z. B. VPS nahe Singapur; sonst automatischer Rückfall).')
+    p.add_argument('--precise-clock', dest='precise_clock', action='store_true', default=True,
+                   help='Server-Uhr millisekundengenau abtasten (STANDARD: an). Nur mit sehr '
+                        'niedriger Latenz wirksam, z. B. VPS nahe Singapur; sonst automatischer '
+                        'Rückfall auf die grobe Messung.')
+    p.add_argument('--no-precise-clock', dest='precise_clock', action='store_false',
+                   help='Präzise Server-Uhr-Messung abschalten (nur die grobe Date-Messung nutzen).')
     p.add_argument('--log', default=None, metavar='PFAD',
                    help='Protokolldatei (JSON-Zeilen). Standard: ./xiaomi-unlock-run.log.')
     p.add_argument('--no-log', action='store_true', help='Keine Protokolldatei schreiben.')
