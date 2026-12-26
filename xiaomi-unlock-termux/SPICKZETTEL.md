@@ -3,7 +3,7 @@
 ## Die 3 wichtigsten Fakten
 - **1 frischer Token** reicht (egal wie viele Worker). Token läuft schnell ab → erst ~15 Min vorher holen.
 - **Reset = 17:00 Uhr CET** (= 00:00 Peking). Lauf vorher starten, laufen lassen.
-- **Banner muss `v1.2-termux…` zeigen** (sonst alte Datei).
+- **Banner muss `v1.3-termux…` zeigen** (sonst alte Datei).
 
 ## Token-Login
 ```
@@ -48,7 +48,7 @@ python3 xiaomi_unlock_termux.py --dry-run --target-in 120 --token "test" --verbo
 nano cookies.json        # JSON einfügen, Strg+O, Enter, Strg+X
 python3 xiaomi_unlock_termux.py --check-only --cookies-json cookies.json   # "bereit"?
 tmux new -s unlock
-python3 xiaomi_unlock_termux.py --cookies-json cookies.json                # starten
+python3 xiaomi_unlock_termux.py --cookies-json cookies.json --precise-clock   # starten (VPS!)
 # abkoppeln: Strg+B, dann D     | zurück: tmux attach -t unlock
 ```
 **Danach:**
@@ -60,8 +60,9 @@ Server danach im Vultr-Dashboard **Destroy** (stoppt Kosten).
 ---
 
 ## Dateien
-- `xiaomi_unlock_termux_8.py` → 8 Worker (sicherer, Banner `v1.2-termux-8w`)
-- `xiaomi_unlock_termux.py` → 12 Worker (mehr Druck, Banner `v1.2-termux`)
+- `xiaomi_unlock_termux_8.py` → 8 Worker (sicherer, Banner `v1.3-termux-8w`)
+- `xiaomi_unlock_termux.py` → 12 Worker (mehr Druck, Banner `v1.3-termux`)
+- Auf dem **VPS** zusätzlich `--precise-clock` anhängen (nur dort sinnvoll).
 
 ## Fehler
 - **„Token abgelaufen" / 100004** → neuen Token holen (ist abgelaufen oder abgeschnitten).

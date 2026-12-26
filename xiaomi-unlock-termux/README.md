@@ -155,10 +155,11 @@ Alle Optionen:
 | `--days N` | N Tage im Voraus planen (1 = nächste Mitternacht, Standard). |
 | `--lead-ms MS` | So viele ms vor Mitternacht senden (0–500). Standard: automatisch gemessen. |
 | `--no-limit` | Lokales 1-Anfrage-pro-Tag-Limit deaktivieren (auf eigene Verantwortung). |
-| `--workers N` | **Aggressiver Burst:** so viele parallele Verbindungen (Standard **12**, max. 24). |
+| `--workers N` | **Aggressiver Burst:** so viele parallele Verbindungen (Standard **12**, max. 32). |
 | `--single` | Nur **einen** exakt getimten Request senden (wie `--workers 1`). |
 | `--pre-ms MS` | Burst beginnt so viele ms **vor** Mitternacht zu feuern (Standard 400). |
 | `--post-ms MS` | Burst feuert so viele ms **nach** Mitternacht weiter (Standard 1500). |
+| `--precise-clock` | Server-Uhr **millisekundengenau** abtasten (nur sinnvoll mit sehr niedriger Latenz, z. B. VPS nahe Singapur; sonst automatischer Rückfall auf die grobe Messung). |
 | `--log PFAD` | Protokolldatei (JSON-Zeilen). Standard: `./xiaomi-unlock-run.log`. |
 | `--no-log` | Keine Protokolldatei schreiben. |
 | `--lang de\|en` | Sprache (Standard: `de`). |
@@ -180,6 +181,12 @@ Alternativ per Umgebungsvariable: `export XIAOMI_TOKEN="DEIN_TOKEN"`.
   aus dem `Date`-Antwort-Header die **Server-Uhr** von Xiaomi gegen die NTP-Zeit.
   Weicht sie deutlich ab (≥ 0,75 s), wird das Ziel entsprechend verschoben –
   denn das Kontingent öffnet nach *Xiaomis* Uhr, nicht nach NTP.
+- Mit `--precise-clock` wird die Server-Uhr vorab **feiner** bestimmt: das Tool
+  tastet rund 2 s lang den `Date`-Header ab und findet die genauen Momente, in
+  denen die Server-Sekunde umspringt – das pinnt den Versatz auf ~±20 ms statt
+  der groben 1-s-Auflösung. Das funktioniert nur, wenn die Antworten **deutlich
+  schneller als 1 s** kommen (also auf einem VPS nahe dem Server); sonst fällt
+  es automatisch auf die grobe Schätzung zurück.
 
 ### Aggressiver Burst (Standard)
 

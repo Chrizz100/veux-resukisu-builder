@@ -44,7 +44,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
-APP_VERSION = '1.2-termux-8w'
+APP_VERSION = '1.3-termux-8w'
 COMMUNITY_URL = 'https://new.c.mi.com/global'
 API_BASE = 'https://sgp-api.buy.mi.com/bbs/api/global'
 BEIJING = timezone(timedelta(hours=8))
@@ -66,7 +66,7 @@ DEPENDENCIES = ('urllib3', 'ntplib')
 
 # Aggressiver Burst: viele parallele Verbindungen feuern um Mitternacht.
 BURST_WORKERS_DEFAULT = 8
-BURST_WORKERS_MAX = 24
+BURST_WORKERS_MAX = 32
 BURST_PRE_MS = 400          # Feuern beginnt so viele ms VOR dem Ziel
 BURST_POST_MS = 1500        # und endet so viele ms NACH dem Ziel
 BURST_PREWARM_LEAD = 4.0    # Verbindungen so viele Sekunden vor dem Feuern öffnen
@@ -80,6 +80,15 @@ BURST_SPREAD_MS = 500       # Worker-Starts über so viele ms staffeln, damit di
                             # Anfragen zu verschiedenen Zeiten rund um den Reset
                             # ankommen (deckt die Server-Uhr-Unsicherheit ab,
                             # statt dass alle denselben Moment treffen).
+# Präzise Server-Uhr (--precise-clock): die Sekundengrenze des Servers abtasten,
+# um den Versatz auf ~±20 ms zu bestimmen (statt der groben 1-s-Date-Auflösung).
+# Lohnt nur mit sehr niedriger Latenz (VPS nahe dem Server); auf dem Handy sind
+# die Antworten zu langsam -> es wird automatisch auf die grobe Messung
+# zurückgefallen.
+PRECISE_SAMPLE_LEAD = 9.0      # ab T-9 s abtasten
+PRECISE_SAMPLE_SECONDS = 2.0   # so lange abtasten (muss > 1 s sein)
+PRECISE_SAMPLE_GAP = 0.04      # Abstand zwischen Abtastungen
+PRECISE_MAX_JITTER = 0.08      # nur anwenden, wenn die Streuung darunter liegt
 # Ergebnisse, die den GANZEN Burst stoppen – aber erst AB Mitternacht (die
 # Zeit-Schranke steckt in dispatch_burst). 'quota', 'blocked' und 'deferred'
 # stehen hier BEWUSST nicht: Vor dem Reset meldet der Server noch das (volle)
@@ -207,6 +216,9 @@ CATALOG = {
         'server_clock_shift': 'Zielzeit um {ms} ms an die Server-Uhr angepasst.',
         'server_clock_small': 'Versatz klein genug – das Burst-Zeitfenster deckt ihn ab.',
         'server_clock_none': 'Server-Uhr nicht messbar – es wird die NTP-Zeit genutzt.',
+        'precise_sampling': 'Präzise Server-Uhr-Messung läuft (taste die Sekundengrenze ab)…',
+        'server_clock_precise': 'Präziser Server-Versatz: {ms} ms (Streuung ±{jit} ms, {n} Übergänge) – angewandt.',
+        'precise_failed': 'Präzise Messung unsicher (zu langsam/zu wenig Daten) – nutze die grobe Schätzung.',
         'log_to': 'Protokoll dieses Laufs: {path}',
     },
     'en': {
@@ -308,6 +320,9 @@ CATALOG = {
         'server_clock_shift': 'Target shifted by {ms} ms to match the server clock.',
         'server_clock_small': 'Offset small enough – the burst window covers it.',
         'server_clock_none': 'Server clock not measurable – using NTP time.',
+        'precise_sampling': 'Measuring the server clock precisely (sampling the second boundary)…',
+        'server_clock_precise': 'Precise server offset: {ms} ms (jitter ±{jit} ms, {n} transitions) – applied.',
+        'precise_failed': 'Precise measurement unreliable (too slow/too little data) – using the coarse estimate.',
         'log_to': 'Run log: {path}',
     },
 }
@@ -1209,20 +1224,78 @@ def _measure_server_offset(sender, clock, cancel, workers, logger):
     return applied, measured
 
 
+def _measure_server_boundary(sender, clock, cancel, seconds, gap):
+    """Rapidly sample the server 'Date' header and locate the exact local
+    moments its whole second ticks over, to pin (server - local) to within the
+    sampling gap. Only works where responses are far faster than one second
+    (i.e. a VPS near the server); otherwise too few transitions are seen.
+
+    Returns (offset_seconds, jitter_seconds, transitions) or (None, None, 0).
+    """
+    samples = []  # (local_receive_time, server_whole_second)
+    end = clock.now() + seconds
+    while clock.now() < end and not cancel.is_set():
+        before = clock.now()
+        date = sender.warm()
+        after = clock.now()
+        epoch = parse_http_date(date)
+        if epoch is not None:
+            samples.append(((before + after) / 2.0, epoch))
+        if gap and cancel.wait(gap):
+            break
+    offsets = []
+    for (t0, s0), (t1, s1) in zip(samples, samples[1:]):
+        if s1 == s0 + 1:  # the server's second ticked over between t0 and t1
+            offsets.append(s1 - (t0 + t1) / 2.0)
+    if not offsets:
+        return None, None, 0
+    offsets.sort()
+    median = offsets[len(offsets) // 2]
+    jitter = offsets[-1] - offsets[0] if len(offsets) > 1 else 0.0
+    return median, jitter, len(offsets)
+
+
 def dispatch_burst(sender, clock, target, cancel, emit, logger,
-                   workers, lead, pre_ms, post_ms, send=True):
+                   workers, lead, pre_ms, post_ms, send=True, precise=False):
     """Prewarm, align to the server clock, then fire a parallel burst.
 
     Returns (Outcome, requests_sent). With send=False (dry run) it walks the
     whole timing path and the server-clock measurement but sends no apply POST.
+    With precise=True it first pins the server clock to ~tens of ms by sampling
+    the second boundary (useful only on a low-latency host).
     """
+    precise_offset = None
+    if precise:
+        if not clock.wait_until(target - PRECISE_SAMPLE_LEAD, cancel):
+            return Outcome('cancelled', text('schedule_cancelled')), 0
+        emit('log', text('precise_sampling'))
+        off, jitter, transitions = _measure_server_boundary(
+            sender, clock, cancel, PRECISE_SAMPLE_SECONDS, PRECISE_SAMPLE_GAP)
+        if cancel.is_set():
+            return Outcome('cancelled', text('schedule_cancelled')), 0
+        if off is not None and jitter is not None and jitter <= PRECISE_MAX_JITTER:
+            precise_offset = off
+            emit('log', text('server_clock_precise', ms=_signed_ms(off),
+                             jit=round(jitter * 1000), n=transitions))
+            if logger is not None:
+                logger({'op': 'server_boundary', 'offset_ms': round(off * 1000),
+                        'jitter_ms': round(jitter * 1000), 'transitions': transitions})
+        else:
+            emit('log', text('precise_failed'))
+            if logger is not None:
+                logger({'op': 'server_boundary', 'offset_ms': None,
+                        'jitter_ms': None if jitter is None else round(jitter * 1000),
+                        'transitions': transitions})
     if not clock.wait_until(target - BURST_PREWARM_LEAD, cancel):
         return Outcome('cancelled', text('schedule_cancelled')), 0
     emit('log', text('burst_prewarm', workers=workers))
     applied, measured = _measure_server_offset(sender, clock, cancel, workers, logger)
     if cancel.is_set():
         return Outcome('cancelled', text('schedule_cancelled')), 0
-    if measured is None:
+    if precise_offset is not None:
+        # Precise measurement wins over the coarse one, regardless of threshold.
+        applied, measured = precise_offset, precise_offset
+    elif measured is None:
         emit('log', text('server_clock_none'))
     else:
         emit('log', text('server_clock', ms=_signed_ms(measured)))
@@ -1675,6 +1748,9 @@ def build_parser():
                    help=f'Burst: so viele ms VOR Mitternacht zu feuern beginnen (Standard {int(BURST_PRE_MS)}).')
     p.add_argument('--post-ms', type=float, default=BURST_POST_MS, metavar='MS',
                    help=f'Burst: so viele ms NACH Mitternacht weiterfeuern (Standard {int(BURST_POST_MS)}).')
+    p.add_argument('--precise-clock', action='store_true',
+                   help='Server-Uhr millisekundengenau abtasten (nur sinnvoll mit sehr '
+                        'niedriger Latenz, z. B. VPS nahe Singapur; sonst automatischer Rückfall).')
     p.add_argument('--log', default=None, metavar='PFAD',
                    help='Protokolldatei (JSON-Zeilen). Standard: ./xiaomi-unlock-run.log.')
     p.add_argument('--no-log', action='store_true', help='Keine Protokolldatei schreiben.')
@@ -1881,7 +1957,7 @@ def main(argv=None):
                         sender, clock, target_ts, cancel, emit, logit,
                         workers=args.workers, lead=measured_lead or 0.0,
                         pre_ms=args.pre_ms, post_ms=args.post_ms,
-                        send=not args.dry_run)
+                        send=not args.dry_run, precise=args.precise_clock)
                 finally:
                     sender.close()
                 # Am Ende einmal den Status nachschlagen, wenn nicht ohnehin

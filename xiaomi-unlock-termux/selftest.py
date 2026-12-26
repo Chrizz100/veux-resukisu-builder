@@ -559,6 +559,37 @@ class RunBatchDispatchTests(unittest.TestCase):
         self.assertFalse(called)
 
 
+class ServerBoundaryTests(unittest.TestCase):
+    def test_recovers_offset_from_second_boundary(self):
+        # Fake server whose Date header = floor(local_now + OFFSET). Sampling
+        # across >1 s must recover OFFSET to within the sampling gap.
+        from email.utils import formatdate
+
+        OFFSET = 0.2
+        clock = app.SyncedClock(time.time())
+
+        class BoundarySender:
+            def warm(self_):
+                return formatdate(int(clock.now() + OFFSET), usegmt=True)
+
+        off, jitter, n = app._measure_server_boundary(
+            BoundarySender(), clock, threading.Event(), seconds=1.3, gap=0.02)
+        self.assertIsNotNone(off)
+        self.assertGreaterEqual(n, 1)
+        self.assertAlmostEqual(off, OFFSET, delta=0.06)
+
+    def test_no_transition_returns_none(self):
+        # A sender with no Date header yields no transitions.
+        class Blind:
+            def warm(self_):
+                return None
+        off, jitter, n = app._measure_server_boundary(
+            Blind(), app.SyncedClock(time.time()), threading.Event(),
+            seconds=0.2, gap=0.02)
+        self.assertIsNone(off)
+        self.assertEqual(n, 0)
+
+
 class BurstSenderConfigTests(unittest.TestCase):
     def test_short_read_timeout(self):
         sender = app.BurstSender(app.Credential('tok'), 8)
