@@ -52,6 +52,10 @@ BEIJING = timezone(timedelta(hours=8))
 MAX_ATTEMPTS = 1
 WINDOW_SECONDS = 1.0
 PREFLIGHT_SECONDS = 15
+# --daily: so viele Sekunden VOR Mitternacht aufwachen, Token neu einlesen,
+# Status prüfen und die Uhr synchronisieren (der eigentliche Burst wartet dann
+# die letzten Minuten selbst ab). 10 Minuten lassen reichlich Luft.
+DAILY_PRE_SECONDS = 600
 PREPARE_MARGIN_SECONDS = 2
 REFRESH_CUTOFF_SECONDS = 60
 SPIN_SECONDS = 0.03
@@ -220,6 +224,14 @@ CATALOG = {
         'server_clock_precise': 'Präziser Server-Versatz: {ms} ms (Streuung ±{jit} ms, {n} Übergänge) – angewandt.',
         'precise_failed': 'Präzise Messung unsicher (zu langsam/zu wenig Daten) – nutze die grobe Schätzung.',
         'log_to': 'Protokoll dieses Laufs: {path}',
+        'daily_header': 'Täglich-Modus: Versuch in jeder Nacht um 00:00 Peking (17:00 CET), bis es klappt.',
+        'daily_token_note': 'Der Token wird VOR jeder Nacht neu aus der Datei gelesen. Token laufen schnell ab – lege rechtzeitig einen frischen Export dort ab (sonst wird die Nacht übersprungen).',
+        'daily_waiting': 'Warte bis zur nächsten Nacht: {local}. (Strg+C beendet den Täglich-Modus.)',
+        'daily_night': '--- Nacht {night}: {local} ---',
+        'daily_no_token': 'Kein gültiger Token in der Datei – diese Nacht wird übersprungen. Bitte Export erneuern.',
+        'daily_retry': 'Diese Nacht ohne Erfolg ({kind}). Nächster Versuch morgen Nacht.',
+        'daily_success': 'Erfolg nach {night} Nacht/Nächten – Täglich-Modus beendet.',
+        'daily_stopped': 'Täglich-Modus beendet.',
     },
     'en': {
         'deadline': '{day:02d} {month_name}',
@@ -324,6 +336,14 @@ CATALOG = {
         'server_clock_precise': 'Precise server offset: {ms} ms (jitter ±{jit} ms, {n} transitions) – applied.',
         'precise_failed': 'Precise measurement unreliable (too slow/too little data) – using the coarse estimate.',
         'log_to': 'Run log: {path}',
+        'daily_header': 'Daily mode: attempt every night at 00:00 Beijing (09:00 UTC) until it succeeds.',
+        'daily_token_note': 'The token is re-read from the file BEFORE each night. Tokens expire quickly – drop a fresh export there in time (otherwise the night is skipped).',
+        'daily_waiting': 'Waiting for the next night: {local}. (Ctrl+C ends daily mode.)',
+        'daily_night': '--- Night {night}: {local} ---',
+        'daily_no_token': 'No valid token in the file – skipping this night. Please refresh the export.',
+        'daily_retry': 'No success this night ({kind}). Next attempt tomorrow night.',
+        'daily_success': 'Success after {night} night(s) – daily mode done.',
+        'daily_stopped': 'Daily mode stopped.',
     },
 }
 
@@ -1472,6 +1492,63 @@ def next_midnight(timestamp):
     return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
+def _sleep_until_wall(epoch, cancel, now_fn=time.time):
+    """Interruptible sleep until a wall-clock epoch. Returns True if the moment
+    was reached, False if cancelled first. Uses the system clock (good enough
+    for the coarse day-to-day scheduling; the precise midnight timing is done
+    later by the synced clock)."""
+    while True:
+        remaining = epoch - now_fn()
+        if remaining <= 0:
+            return not cancel.is_set()
+        if cancel.wait(min(remaining, 30.0)):
+            return False
+
+
+def daily_loop(acquire, run_night, cancel, emit, logit,
+               *, now_fn=time.time, sleep_until=_sleep_until_wall,
+               pre_seconds=DAILY_PRE_SECONDS, max_nights=None):
+    """Run one attempt per Beijing midnight until it is approved or cancelled.
+
+    acquire()            -> token string ('' / falsy when none or invalid)
+    run_night(token, tgt) -> outcome-kind string ('approved' on success)
+
+    The token is fetched via acquire() only once we are close to each night, so
+    a freshly dropped-in export is used (tokens expire fast). A night with no
+    valid token is skipped. Returns the final outcome kind.
+    """
+    nights = 0
+    last = 'pending'
+    while not cancel.is_set():
+        target = next_midnight(now_fn())
+        emit('info', text('daily_waiting', local=fmt_local(target)))
+        logit({'op': 'daily_wait', 'target': round(target),
+               'wake_in_s': round(target - pre_seconds - now_fn())})
+        if not sleep_until(target - pre_seconds, cancel):
+            return 'cancelled'
+        token = acquire()
+        if token:
+            nights += 1
+            emit('info', text('daily_night', night=nights, local=fmt_local(target)))
+            last = run_night(token, target)
+            logit({'op': 'daily_result', 'night': nights, 'kind': last})
+            if last == 'approved':
+                emit('info', text('daily_success', night=nights))
+                return last
+            emit('hint', text('daily_retry', kind=last))
+            if max_nights is not None and nights >= max_nights:
+                return last
+        else:
+            emit('hint', text('daily_no_token'))
+            logit({'op': 'daily_skip', 'reason': 'no_token', 'target': round(target)})
+            last = 'expired'
+        # Make sure we are past this midnight before recomputing the next one,
+        # so the loop advances to the following day instead of re-firing tonight.
+        if not sleep_until(target + 60, cancel):
+            return 'cancelled'
+    return last
+
+
 # ---------------------------------------------------------------------------
 # Kernablauf: Resync + Latenz + Statusprüfung, dann entweder ein einzelner,
 # vorbereiteter POST ohne Replay – oder (bei dispatch=) der parallele Burst.
@@ -1696,6 +1773,31 @@ def acquire_token(args, emit):
     return ''
 
 
+def acquire_valid_token(args, emit):
+    """Fetch, normalise and validate the token in one step.
+
+    Returns (token, reason) with reason one of 'ok' | 'missing' | 'invalid'.
+    Applies the same --decode / percent-encoding handling as a single run, so
+    the daily loop can re-read a freshly dropped-in export each night.
+    """
+    token = acquire_token(args, emit)
+    if not token:
+        return '', 'missing'
+    if args.decode:
+        token, decoded = maybe_url_decode(token)
+        if decoded:
+            emit('info', text('token_decoded'))
+    elif '%' in token:
+        # Likely percent-encoded; the browser sends it verbatim, so we do too.
+        emit('hint', text('token_encoded_hint'))
+    if not valid_token(token):
+        return token, 'invalid'
+    if args.verbose:
+        preview = (token[:3] + '…' + token[-3:]) if len(token) > 8 else '…'
+        emit('diagnostic', {'operation': 'token', 'length': len(token), 'preview': preview})
+    return token, 'ok'
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -1733,6 +1835,9 @@ def build_parser():
                    help='Kompletter Zeitablauf bis Mitternacht, aber KEIN echter Request und keine Buchung.')
     p.add_argument('--days', type=int, default=1,
                    help='Für wie viele Tage im Voraus (1 = nächste Mitternacht Peking). Standard: 1.')
+    p.add_argument('--daily', action='store_true',
+                   help='Täglich-Modus: jede Nacht automatisch erneut versuchen, bis es klappt '
+                        '(Token wird vor jeder Nacht neu aus der Datei gelesen). In tmux starten.')
     p.add_argument('--target-in', type=float, default=None, metavar='SEKUNDEN',
                    help='TEST: Zielzeit auf jetzt + N Sekunden setzen statt Mitternacht (am besten mit --dry-run; ~120 empfohlen).')
     p.add_argument('--lead-ms', type=float, default=None,
@@ -1769,6 +1874,135 @@ def build_parser():
     return p
 
 
+def run_attempt(args, client, token, cancel, emit, palette, logit, ledger, target=None):
+    """Run one full scheduling attempt: bind identity, check status, synchronise
+    the clock, then schedule and fire the burst for the next Beijing midnight.
+
+    Returns (rc, outcome_kind). rc is a process-style return code (0 ok, 1 no
+    success); outcome_kind is the Outcome.kind / status kind the daily loop keys
+    on ('approved' == success). With `target` given the midnight timestamp is
+    fixed by the caller (daily mode); otherwise it is derived from args. May
+    raise UserError (e.g. an expired token at bind time); callers that loop
+    should catch it.
+    """
+    credential = Credential(token)
+
+    # 1) Identität binden (validiert den Token früh, liefert die Konto-ID)
+    if ledger is not None and not args.check_only:
+        credential = bind_identity(client, credential)
+
+    # 2) Status prüfen (Systemuhr genügt hier)
+    print(render(text('checking')))
+    state = client.status(credential)
+    emit('status', state)
+    if args.check_only:
+        return (0 if state.kind in ('ready', 'approved') else 1), state.kind
+    if state.kind != 'ready':
+        # approved / blocked / young / expired / error -> hier endet der Versuch.
+        return (0 if state.kind == 'approved' else 1), state.kind
+
+    # 3) Zeit präzise synchronisieren (nur fürs Mitternachts-Timing)
+    print(render(text('syncing')))
+    clock = synchronize_clock(cancel)
+    if clock is None:
+        raise UserError(text('schedule_cancelled'))
+    emit('info', text('synced'))
+    # Critical: the dispatch guards in apply()/request() compare against
+    # client.now(). It must be the SAME synchronized clock that run_batch's
+    # wait_until() uses, otherwise apply fires a hair early and is refused.
+    client.now = clock.now
+
+    # 4) Zielzeitpunkt bestimmen
+    if target is None:
+        if args.target_in is not None:
+            target = clock.now() + max(args.target_in, 1.0)
+            emit('hint', text('test_target', sec=args.target_in))
+        else:
+            target = next_midnight(clock.now()) + (args.days - 1) * 86400
+    print()
+    print(f'{palette.bold}{render(text("scheduled_for", local=fmt_local(target), beijing=fmt_beijing(target)))}{palette.reset}')
+    remaining = target - clock.now()
+    h = int(remaining // 3600)
+    m = int((remaining % 3600) // 60)
+    s = int(remaining % 60)
+    print(render(text('remaining', h=h, m=m, s=s)))
+    if remaining < PREFLIGHT_SECONDS + PREPARE_MARGIN_SECONDS + 10:
+        emit('hint', text('too_close', sec=remaining))
+    emit('hint', text('keep_awake'))
+    emit('hint', text('cancel_hint'))
+    print()
+
+    # 5) Zeitnahe Neusynchronisation nur, wenn genug Zeit bleibt
+    resync = synchronize_clock if remaining > 150 else None
+    lead = None if args.lead_ms is None else min(max(args.lead_ms / 1000.0, 0.0), MAX_LEAD_SECONDS)
+
+    dispatch = None
+    if args.workers > 1:
+        print()
+        print(f'{palette.yellow}{render(text("burst_mode", workers=args.workers, pre=int(args.pre_ms), post=int(args.post_ms)))}{palette.reset}')
+        print(f'{palette.dim}{render(text("burst_warn"))}{palette.reset}')
+        print()
+
+        def dispatch(target_ts, measured_lead):
+            reserve_at = None
+            if ledger is not None and credential.account_id:
+                guard = ledger.reserve(credential.account_id, clock.now(), target=target_ts)
+                if guard is not None:
+                    return guard
+                reserve_at = clock.now()
+            sender = BurstSender(credential, args.workers)
+            try:
+                result, sent = dispatch_burst(
+                    sender, clock, target_ts, cancel, emit, logit,
+                    workers=args.workers, lead=measured_lead or 0.0,
+                    pre_ms=args.pre_ms, post_ms=args.post_ms,
+                    send=not args.dry_run, precise=args.precise_clock)
+            finally:
+                sender.close()
+            # Am Ende einmal den Status nachschlagen, wenn nicht ohnehin schon
+            # 'approved': Eine wegen des kurzen Lese-Timeouts abgebrochene Anfrage
+            # (-> 'uncertain') kann serverseitig doch genehmigt worden sein.
+            if result.kind != 'approved' and sent and not cancel.is_set():
+                try:
+                    confirmed = client.status(credential)
+                except UserError:
+                    confirmed = None
+                if confirmed is not None and confirmed.kind == 'approved':
+                    result = confirmed
+            if ledger is not None and reserve_at is not None:
+                # Only count the Beijing day as used if a request actually reached
+                # the server; otherwise free the local slot for a retry.
+                reached_server = sent > 0 and result.kind != 'connect_failed'
+                try:
+                    if reached_server:
+                        ledger.remember(credential.account_id, result, clock.now())
+                    else:
+                        ledger.release(credential.account_id, target_ts, reserve_at)
+                except UserError:
+                    pass
+            return result
+
+    with TermuxWakeLock(emit):
+        outcome = run_batch(client, credential, clock, target, MAX_ATTEMPTS, cancel, emit,
+                            resynchronize=resync, lead=lead, dispatch=dispatch)
+
+    # 6) Ergebnis
+    print()
+    print(f'{palette.bold}--- {render(text("result_header"))} ---{palette.reset}')
+    msg = render(outcome.message)
+    rc = 0
+    if outcome.kind in _GOOD:
+        print(f'{palette.green}{palette.bold}{msg}{palette.reset}')
+    elif outcome.kind in _BAD:
+        print(f'{palette.red}{msg}{palette.reset}')
+        rc = 1
+    else:
+        print(msg)
+    if outcome.kind == 'approved':
+        print(f'{palette.yellow}{render(text("device_note"))}{palette.reset}')
+    return rc, outcome.kind
+
+
 def main(argv=None):
     global LANGUAGE
     args = build_parser().parse_args(argv)
@@ -1793,6 +2027,9 @@ def main(argv=None):
     if args.days < 1 or args.days > 30:
         print('--days muss zwischen 1 und 30 liegen.')
         return 2
+    if args.daily and (args.check_only or args.target_in is not None):
+        print('--daily lässt sich nicht mit --check-only oder --target-in kombinieren.')
+        return 2
     if args.single:
         args.workers = 1
     if args.workers < 1 or args.workers > BURST_WORKERS_MAX:
@@ -1812,26 +2049,17 @@ def main(argv=None):
     print(f'{palette.dim}{render(text("cli_subtitle"))}{palette.reset}')
     print()
 
-    # Token
-    token = acquire_token(args, emit)
-    if not token:
-        print(f'{palette.red}{render(text("need_token"))}{palette.reset}')
-        print(render(text('token_invalid')))
+    # Token. Im Einzel-Modus muss er jetzt gültig sein; im Täglich-Modus liest
+    # die Schleife ihn VOR jeder Nacht neu ein, daher ist ein Fehlstart dort ok.
+    token, reason = acquire_valid_token(args, emit)
+    if reason != 'ok' and not args.daily:
+        if reason == 'missing':
+            print(f'{palette.red}{render(text("need_token"))}{palette.reset}')
+            print(render(text('token_invalid')))
+        else:
+            print(f'{palette.red}{render(text("token_invalid"))}{palette.reset}')
+            print(f'{palette.dim}  (Länge/length {len(token)}, {token_reject_reason(token)}){palette.reset}')
         return 2
-    if args.decode:
-        token, decoded = maybe_url_decode(token)
-        if decoded:
-            emit('info', text('token_decoded'))
-    elif '%' in token:
-        # Likely percent-encoded; the browser sends it verbatim, so we do too.
-        emit('hint', text('token_encoded_hint'))
-    if not valid_token(token):
-        print(f'{palette.red}{render(text("token_invalid"))}{palette.reset}')
-        print(f'{palette.dim}  (Länge/length {len(token)}, {token_reject_reason(token)}){palette.reset}')
-        return 2
-    if args.verbose:
-        preview = (token[:3] + '…' + token[-3:]) if len(token) > 8 else '…'
-        emit('diagnostic', {'operation': 'token', 'length': len(token), 'preview': preview})
 
     # Instanz-Sperre + Buch
     lock = InstanceLock(state_directory() / 'instance.lock')
@@ -1882,130 +2110,39 @@ def main(argv=None):
         trace = None
 
     client = MiClient(ledger=ledger, trace=trace, dry_run=args.dry_run)
-    credential = Credential(token)
 
     rc = 0
     try:
-        # 1) Identität binden (nur beim Planen; validiert den Token früh und
-        #    liefert die Konto-ID für das lokale 1-Anfrage-pro-Tag-Limit)
-        if ledger is not None and not args.check_only:
-            try:
-                credential = bind_identity(client, credential)
-            except UserError as exc:
-                print(f'{palette.red}{render(exc.text)}{palette.reset}')
-                return 2
+        if args.daily:
+            # Täglich-Modus: jede Nacht automatisch neu versuchen, Token vorher
+            # frisch aus der Datei lesen. Ein einzelner Fehlschlag (abgelaufener
+            # Token, Kontingent voll) beendet die Schleife nicht.
+            print(f'{palette.bold}{render(text("daily_header"))}{palette.reset}')
+            emit('hint', text('daily_token_note'))
 
-        # 2) Status jetzt prüfen (Systemuhr genügt hier)
-        print(render(text('checking')))
-        state = client.status(credential)
-        emit('status', state)
-        if args.check_only:
-            return 0 if state.kind in ('ready', 'approved') else 1
-        if state.kind != 'ready':
-            # approved / blocked / young / expired / error -> hier endet es.
-            return 0 if state.kind == 'approved' else 1
+            def acquire():
+                tk, why = acquire_valid_token(args, emit)
+                return tk if why == 'ok' else ''
 
-        # 3) Zeit präzise synchronisieren (nur fürs Mitternachts-Timing)
-        print(render(text('syncing')))
-        clock = synchronize_clock(cancel)
-        if clock is None:
-            raise UserError(text('schedule_cancelled'))
-        emit('info', text('synced'))
-        # Critical: the dispatch guards in apply()/request() compare against
-        # client.now(). It must be the SAME synchronized clock that run_batch's
-        # wait_until() uses, otherwise apply fires a hair early and is refused
-        # with 'prepare_early'. (Matches the reference tool's now=clock.now.)
-        client.now = clock.now
-
-        # 4) Zielzeitpunkt bestimmen
-        if args.target_in is not None:
-            target = clock.now() + max(args.target_in, 1.0)
-            emit('hint', text('test_target', sec=args.target_in))
-        else:
-            target = next_midnight(clock.now()) + (args.days - 1) * 86400
-        print()
-        print(f'{palette.bold}{render(text("scheduled_for", local=fmt_local(target), beijing=fmt_beijing(target)))}{palette.reset}')
-        remaining = target - clock.now()
-        h = int(remaining // 3600)
-        m = int((remaining % 3600) // 60)
-        s = int(remaining % 60)
-        print(render(text('remaining', h=h, m=m, s=s)))
-        if remaining < PREFLIGHT_SECONDS + PREPARE_MARGIN_SECONDS + 10:
-            emit('hint', text('too_close', sec=remaining))
-        emit('hint', text('keep_awake'))
-        emit('hint', text('cancel_hint'))
-        print()
-
-        # 5) Zeitnahe Neusynchronisation nur, wenn genug Zeit bleibt
-        resync = synchronize_clock if remaining > 150 else None
-        lead = None if args.lead_ms is None else min(max(args.lead_ms / 1000.0, 0.0), MAX_LEAD_SECONDS)
-
-        dispatch = None
-        if args.workers > 1:
-            print()
-            print(f'{palette.yellow}{render(text("burst_mode", workers=args.workers, pre=int(args.pre_ms), post=int(args.post_ms)))}{palette.reset}')
-            print(f'{palette.dim}{render(text("burst_warn"))}{palette.reset}')
-            print()
-
-            def dispatch(target_ts, measured_lead):
-                reserve_at = None
-                if ledger is not None and credential.account_id:
-                    guard = ledger.reserve(credential.account_id, clock.now(), target=target_ts)
-                    if guard is not None:
-                        return guard
-                    reserve_at = clock.now()
-                sender = BurstSender(credential, args.workers)
+            def run_night(night_token, target_ts):
                 try:
-                    result, sent = dispatch_burst(
-                        sender, clock, target_ts, cancel, emit, logit,
-                        workers=args.workers, lead=measured_lead or 0.0,
-                        pre_ms=args.pre_ms, post_ms=args.post_ms,
-                        send=not args.dry_run, precise=args.precise_clock)
-                finally:
-                    sender.close()
-                # Am Ende einmal den Status nachschlagen, wenn nicht ohnehin
-                # schon 'approved': Eine wegen des kurzen Lese-Timeouts
-                # abgebrochene Anfrage (-> 'uncertain') kann serverseitig doch
-                # genehmigt worden sein; der Status zeigt das dann an.
-                if result.kind != 'approved' and sent and not cancel.is_set():
-                    try:
-                        confirmed = client.status(credential)
-                    except UserError:
-                        confirmed = None
-                    if confirmed is not None and confirmed.kind == 'approved':
-                        result = confirmed
-                if ledger is not None and reserve_at is not None:
-                    # Only count the Beijing day as used if a request actually
-                    # reached the server. If nothing was sent, or every attempt
-                    # failed to connect (best outcome 'connect_failed'), free the
-                    # local slot so the user may try again.
-                    reached_server = sent > 0 and result.kind != 'connect_failed'
-                    try:
-                        if reached_server:
-                            ledger.remember(credential.account_id, result, clock.now())
-                        else:
-                            ledger.release(credential.account_id, target_ts, reserve_at)
-                    except UserError:
-                        pass
-                return result
+                    _rc, kind = run_attempt(args, client, night_token, cancel,
+                                            emit, palette, logit, ledger, target=target_ts)
+                    return kind
+                except UserError as exc:
+                    print(f'{palette.red}{render(exc.text)}{palette.reset}')
+                    return 'expired'
 
-        with TermuxWakeLock(emit):
-            outcome = run_batch(client, credential, clock, target, MAX_ATTEMPTS, cancel, emit,
-                                resynchronize=resync, lead=lead, dispatch=dispatch)
-
-        # 6) Ergebnis
-        print()
-        print(f'{palette.bold}--- {render(text("result_header"))} ---{palette.reset}')
-        msg = render(outcome.message)
-        if outcome.kind in _GOOD:
-            print(f'{palette.green}{palette.bold}{msg}{palette.reset}')
-        elif outcome.kind in _BAD:
-            print(f'{palette.red}{msg}{palette.reset}')
-            rc = 1
+            final = daily_loop(acquire, run_night, cancel, emit, logit)
+            if final == 'approved':
+                rc = 0
+            elif final == 'cancelled':
+                rc = 130
+            else:
+                rc = 1
         else:
-            print(msg)
-        if outcome.kind == 'approved':
-            print(f'{palette.yellow}{render(text("device_note"))}{palette.reset}')
+            rc, _kind = run_attempt(args, client, token, cancel, emit,
+                                    palette, logit, ledger)
     except UserError as exc:
         print(f'{palette.red}{render(exc.text)}{palette.reset}')
         rc = 2

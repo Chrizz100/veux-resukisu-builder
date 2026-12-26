@@ -59,6 +59,23 @@ Server danach im Vultr-Dashboard **Destroy** (stoppt Kosten).
 
 ---
 
+## C) TÄGLICH automatisch (`--daily`) — Ausdauer
+Versucht es **jede Nacht automatisch**, bis es klappt. Am besten auf dem VPS in `tmux`:
+```bash
+tmux new -s unlock
+python3 xiaomi_unlock_termux.py --daily --cookies-json cookies.json
+# abkoppeln: Strg+B, dann D   |   zurück: tmux attach -t unlock
+```
+- **Token vor jeder Nacht neu** aus `cookies.json` gelesen → rechtzeitig frischen Export dort ablegen (sonst wird die Nacht übersprungen).
+- Reboot-fest alternativ per **cron** (startet jede Nacht im Einzel-Modus):
+```bash
+crontab -e
+# 16:45 CET = 15:45 UTC:
+45 15 * * * cd /root && /usr/bin/python3 xiaomi_unlock_termux.py --cookies-json cookies.json >> daily-cron.log 2>&1
+```
+
+---
+
 ## Dateien
 - `xiaomi_unlock_termux_8.py` → 8 Worker (sicherer, Banner `v1.3-termux-8w`)
 - `xiaomi_unlock_termux.py` → 12 Worker (mehr Druck, Banner `v1.3-termux`)

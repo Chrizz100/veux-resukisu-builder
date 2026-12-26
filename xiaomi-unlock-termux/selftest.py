@@ -611,5 +611,86 @@ class BurstSenderConfigTests(unittest.TestCase):
             sender.close()
 
 
+class _FakeWall:
+    """Deterministic wall clock + sleep for daily_loop tests. sleep_until jumps
+    straight to the requested epoch (no real waiting) so a multi-night loop runs
+    instantly."""
+    def __init__(self, start):
+        self.t = start
+
+    def now(self):
+        return self.t
+
+    def sleep_until(self, epoch, cancel):
+        if cancel.is_set():
+            return False
+        if epoch > self.t:
+            self.t = epoch
+        return True
+
+
+class DailyLoopTests(unittest.TestCase):
+    def _run(self, acquire, run_night, **kw):
+        wall = _FakeWall(1_700_000_000.0)
+        calls = []
+
+        def night(token, target):
+            calls.append((token, target))
+            return run_night(token, target)
+
+        final = app.daily_loop(
+            acquire, night, threading.Event(),
+            lambda *a, **k: None, lambda *a, **k: None,
+            now_fn=wall.now, sleep_until=wall.sleep_until, **kw)
+        return final, calls, wall
+
+    def test_stops_on_approved(self):
+        kinds = iter(['quota', 'quota', 'approved'])
+        final, calls, _ = self._run(lambda: 'tok', lambda t, g: next(kinds))
+        self.assertEqual(final, 'approved')
+        self.assertEqual(len(calls), 3)
+
+    def test_each_night_is_a_distinct_beijing_day(self):
+        kinds = iter(['quota', 'approved'])
+        _, calls, _ = self._run(lambda: 'tok', lambda t, g: next(kinds))
+        targets = [g for _t, g in calls]
+        # Consecutive nights are ~24 h apart.
+        self.assertAlmostEqual(targets[1] - targets[0], 86400, delta=5)
+
+    def test_skips_night_without_token(self):
+        tokens = iter(['', 'tok'])
+        final, calls, _ = self._run(lambda: next(tokens), lambda t, g: 'approved')
+        self.assertEqual(final, 'approved')
+        self.assertEqual(len(calls), 1)  # the empty night did not call run_night
+
+    def test_max_nights_stops_loop(self):
+        final, calls, _ = self._run(lambda: 'tok', lambda t, g: 'quota', max_nights=2)
+        self.assertEqual(final, 'quota')
+        self.assertEqual(len(calls), 2)
+
+    def test_cancel_during_wait(self):
+        # Ctrl+C while waiting for the next night: sleep_until reports cancelled.
+        final = app.daily_loop(
+            lambda: 'tok', lambda t, g: 'approved', threading.Event(),
+            lambda *a, **k: None, lambda *a, **k: None,
+            now_fn=_FakeWall(1_700_000_000.0).now,
+            sleep_until=lambda epoch, cancel: False)
+        self.assertEqual(final, 'cancelled')
+
+
+class DailyCliTests(unittest.TestCase):
+    def test_daily_flag_parses(self):
+        args = app.build_parser().parse_args(['--daily'])
+        self.assertTrue(args.daily)
+
+    def test_daily_rejects_check_only(self):
+        rc = app.main(['--daily', '--check-only', '--token', 'x'])
+        self.assertEqual(rc, 2)
+
+    def test_daily_rejects_target_in(self):
+        rc = app.main(['--daily', '--target-in', '120', '--token', 'x'])
+        self.assertEqual(rc, 2)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

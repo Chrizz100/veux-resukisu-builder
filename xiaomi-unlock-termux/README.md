@@ -153,6 +153,7 @@ Alle Optionen:
 | `--check-only` | Nur Status prüfen und beenden. |
 | `--dry-run` | Kompletter Zeitablauf, aber **kein** echter Request, keine Buchung. |
 | `--days N` | N Tage im Voraus planen (1 = nächste Mitternacht, Standard). |
+| `--daily` | **Täglich-Modus:** jede Nacht automatisch erneut versuchen, bis es klappt (Token wird vor jeder Nacht neu aus der Datei gelesen). In `tmux` starten – siehe Abschnitt 7. |
 | `--lead-ms MS` | So viele ms vor Mitternacht senden (0–500). Standard: automatisch gemessen. |
 | `--no-limit` | Lokales 1-Anfrage-pro-Tag-Limit deaktivieren (auf eigene Verantwortung). |
 | `--workers N` | **Aggressiver Burst:** so viele parallele Verbindungen (Standard **12**, max. 32). |
@@ -227,6 +228,40 @@ ein exakt getimter Request) oder reduziert `--workers`.
 
 Versand ≠ Ankunft: exakte Ankunft lässt sich nicht garantieren (Netz, DNS,
 Server, Betriebssystem). Das ist eine Schätzung, keine Echtzeit-Garantie.
+
+### Täglich-Modus (`--daily`): Ausdauer statt Einzelversuch
+
+Das Kontingent ist oft in Millisekunden weg – eine einzige Nacht ist wie **ein
+Lottoschein**. Der Täglich-Modus macht daraus **viele**: er versucht es **jede
+Nacht automatisch erneut**, bis es klappt.
+
+```bash
+tmux new -s unlock
+python3 xiaomi_unlock_termux.py --daily --cookies-json cookies.json
+# abkoppeln: Strg+B, dann D   |   zurück: tmux attach -t unlock
+```
+
+- **Ablauf:** ~10 Minuten vor jeder Mitternacht wacht das Tool auf, liest den
+  Token **neu aus der Datei**, prüft den Status, synchronisiert die Uhr und
+  feuert den Burst. Bei Erfolg endet der Modus; sonst wartet es auf die nächste
+  Nacht. `Strg+C` beendet ihn.
+- **Wichtig – Token erneuern:** Tokens laufen schnell ab (oft < 1 Tag). Weil der
+  Token vor **jeder** Nacht neu gelesen wird, genügt es, rechtzeitig einen
+  frischen `cookies.json`-Export an dieselbe Stelle zu legen. Fehlt ein gültiger
+  Token, wird die Nacht sauber übersprungen (kein Absturz).
+- **Am besten auf einem VPS**, der durchläuft (siehe unten) – auf dem Handy
+  müsste es 24 h wach bleiben.
+
+**Reboot-fest per `cron` (Alternative zu `tmux`):** Statt eines Dauerprozesses
+kann `cron` das Tool jede Nacht im **Einzel-Modus** starten (es wartet dann die
+letzten Minuten bis Mitternacht selbst ab). Auf dem VPS:
+
+```bash
+# frischen Token in /root/cookies.json ablegen, dann:
+crontab -e
+# diese Zeile einfügen (16:45 CET = 15:45 UTC; VPS-Uhr ist i. d. R. UTC):
+45 15 * * * cd /root && /usr/bin/python3 xiaomi_unlock_termux.py --cookies-json cookies.json >> daily-cron.log 2>&1
+```
 
 ## 6. Problembehebung
 
