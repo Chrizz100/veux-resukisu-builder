@@ -3,7 +3,7 @@
 ## Die 3 wichtigsten Fakten
 - **1 frischer Token** reicht (egal wie viele Worker). Token läuft schnell ab → erst ~15 Min vorher holen.
 - **Reset = 17:00 Uhr CET** (= 00:00 Peking). Lauf vorher starten, laufen lassen.
-- **Banner muss `v1.3-termux…` zeigen** (sonst alte Datei).
+- **Banner muss `v1.4-termux…` zeigen** (sonst alte Datei).
 
 ## Token-Login
 ```
@@ -77,8 +77,8 @@ crontab -e
 ---
 
 ## Dateien
-- `xiaomi_unlock_termux_8.py` → 8 Worker (sicherer, Banner `v1.3-termux-8w`)
-- `xiaomi_unlock_termux.py` → 12 Worker (mehr Druck, Banner `v1.3-termux`)
+- `xiaomi_unlock_termux_8.py` → 8 Worker (sicherer, Banner `v1.4-termux-8w`)
+- `xiaomi_unlock_termux.py` → 12 Worker (mehr Druck, Banner `v1.4-termux`)
 - **Präzise Server-Uhr ist jetzt Standard an** (greift nur auf dem VPS; abschalten mit `--no-precise-clock`).
 
 ## Fehler
