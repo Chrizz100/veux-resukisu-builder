@@ -1,0 +1,180 @@
+name: Vector LSPosed (JingMatrix) + PairIP COMPAT
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+      CCACHE_BASEDIR: "${{ github.workspace }}"
+    steps:
+      - name: Checkout JingMatrix/LSPosed (pinned)
+        uses: actions/checkout@v7
+        with:
+          repository: JingMatrix/LSPosed
+          ref: 7afa2b83a37c53403fb06b95045e5875344dd52c
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Apply PairIP COMPAT patch to LSPlant
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          python3 - "external/lsplant/lsplant/src/main/jni/art/runtime/class_linker.cxx" <<'PY'
+          import sys
+
+          PATH = sys.argv[1]
+          s = open(PATH, encoding="utf-8").read()
+
+          def repl_once(text, old, new, label):
+              n = text.count(old)
+              if n != 1:
+                  raise SystemExit("[pairip-patch] anchor " + label + " count=" + str(n) + " (expected 1)")
+              return text.replace(old, new, 1)
+
+          # 1) includes needed by the per-process check, in the global module fragment
+          inc_old = "#include <sys/types.h>\n"
+          inc_new = ("#include <sys/types.h>\n"
+                     "#include <fcntl.h>\n"
+                     "#include <unistd.h>\n"
+                     "#include <cstring>\n")
+          s = repl_once(s, inc_old, inc_new, "includes")
+
+          # 2) per-process PairIP skip of ClassLinker::RegisterNative (the SIGSEGV trigger)
+          old_block = (
+          "        auto register_native_hooked = sdk_int >= kSdkOreo && sdk_int < kSdkPie\n"
+          "                                          ? handler(RegisterNativeFastWithReturn_)\n"
+          "                                          : handler(RegisterNativeClassLinker_, RegisterNative_,\n"
+          "                                                    RegisterNativeFast_, RegisterNativeThread_);\n"
+          "        if (!register_native_hooked ||\n"
+          "            !handler(UnregisterNativeClassLinker_, UnregisterNative_,\n"
+          "                     UnregisterNativeThread_)) {\n"
+          "            return false;\n"
+          "        }"
+          )
+
+          new_block = (
+          "        // PAIRIP COMPAT: libpairipcore.so (Google Play app-integrity, used by Niantic games\n"
+          "        // such as Ingress and Pokemon GO) crashes with SIGSEGV when ClassLinker::RegisterNative\n"
+          "        // is inline-hooked. In those processes, skip the ClassLinker variant (the ArtMethod\n"
+          "        // RegisterNative variants are kept, which is enough for hooking via the VisiblyInitialized\n"
+          "        // fallback) and do not treat a miss as fatal. Every other process keeps full hooking.\n"
+          "        bool pairip_skip = false;\n"
+          "        {\n"
+          "            char cmdline[256] = {0};\n"
+          "            int cmd_fd = open(\"/proc/self/cmdline\", O_RDONLY | O_CLOEXEC);\n"
+          "            if (cmd_fd >= 0) {\n"
+          "                ssize_t cmd_n = read(cmd_fd, cmdline, sizeof(cmdline) - 1);\n"
+          "                close(cmd_fd);\n"
+          "                if (cmd_n > 0) {\n"
+          "                    const char *colon = std::strchr(cmdline, ':');\n"
+          "                    size_t name_len = colon ? static_cast<size_t>(colon - cmdline)\n"
+          "                                            : std::strlen(cmdline);\n"
+          "                    static constexpr const char *kPairipPackages[] = {\n"
+          "                        \"com.nianticproject.ingress\",\n"
+          "                        \"com.nianticlabs.pokemongo\",\n"
+          "                    };\n"
+          "                    for (const char *pkg : kPairipPackages) {\n"
+          "                        if (name_len == std::strlen(pkg) &&\n"
+          "                            std::strncmp(cmdline, pkg, name_len) == 0) {\n"
+          "                            pairip_skip = true;\n"
+          "                            break;\n"
+          "                        }\n"
+          "                    }\n"
+          "                }\n"
+          "            }\n"
+          "        }\n"
+          "\n"
+          "        if (pairip_skip) {\n"
+          "            if (sdk_int >= kSdkOreo && sdk_int < kSdkPie) {\n"
+          "                handler(RegisterNativeFastWithReturn_);\n"
+          "            } else {\n"
+          "                handler(RegisterNative_, RegisterNativeFast_, RegisterNativeThread_);\n"
+          "            }\n"
+          "            handler(UnregisterNative_, UnregisterNativeThread_);\n"
+          "        } else {\n"
+          "            auto register_native_hooked = sdk_int >= kSdkOreo && sdk_int < kSdkPie\n"
+          "                                              ? handler(RegisterNativeFastWithReturn_)\n"
+          "                                              : handler(RegisterNativeClassLinker_, RegisterNative_,\n"
+          "                                                        RegisterNativeFast_, RegisterNativeThread_);\n"
+          "            if (!register_native_hooked ||\n"
+          "                !handler(UnregisterNativeClassLinker_, UnregisterNative_,\n"
+          "                         UnregisterNativeThread_)) {\n"
+          "                return false;\n"
+          "            }\n"
+          "        }"
+          )
+          s = repl_once(s, old_block, new_block, "register_native_block")
+
+          for needle in ("com.nianticproject.ingress", "com.nianticlabs.pokemongo",
+                         "#include <fcntl.h>", "pairip_skip"):
+              if needle not in s:
+                  raise SystemExit("[pairip-patch] missing after patch: " + needle)
+
+          open(PATH, "w", encoding="utf-8").write(s)
+          print("[pairip-patch] applied OK to " + PATH)
+
+          PY
+          echo '--- lsplant diff (audit) ---'
+          git -C external/lsplant --no-pager diff -- lsplant/src/main/jni/art/runtime/class_linker.cxx | head -140
+          # exactly one submodule file may change
+          test "$(git -C external/lsplant diff --name-only)" = "lsplant/src/main/jni/art/runtime/class_linker.cxx"
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Configure Gradle properties
+        run: |
+          echo 'android.native.buildOutput=verbose' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.parallel=true' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8 -XX:+UseParallelGC' >> ~/.gradle/gradle.properties
+
+      - name: Setup ninja
+        uses: seanmiddleditch/gha-setup-ninja@v6
+        with:
+          version: 1.13.2
+
+      - name: Setup ccache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.ccache
+            ${{ github.workspace }}/.ccache
+          key: ${{ runner.os }}-vectorccache-7afa2b83a37c53403fb06b95045e5875344dd52c
+          restore-keys: |
+            ${{ runner.os }}-vectorccache-
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Remove Android's cmake
+        run: rm -rf $ANDROID_HOME/cmake
+
+      - name: Build with Gradle
+        run: ./gradlew zipAll
+
+      - name: Collect release zip
+        id: collect
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp zygisk/release/Vector-v*-Release.zip out/
+          ls -la out/
+          echo "built $(ls out/)"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vector-lsposed-pairip-compat
+          path: out/*
