@@ -1,0 +1,115 @@
+name: Vector RELEASE 4KB-align (csoloader-anon)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+      CCACHE_BASEDIR: "${{ github.workspace }}"
+    steps:
+      - name: Checkout JingMatrix/LSPosed (pinned, clean)
+        uses: actions/checkout@v7
+        with:
+          repository: JingMatrix/LSPosed
+          ref: 7afa2b83a37c53403fb06b95045e5875344dd52c
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Patch (daemon minify off + 4KB page align)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          test -f daemon/build.gradle.kts && test -f zygisk/src/main/cpp/CMakeLists.txt
+          python3 - <<'PY'
+          import sys
+
+          # (1) daemon: disable R8 minify so VectorDaemon class survives (Release ClassNotFound bug)
+          p1 = "daemon/build.gradle.kts"
+          s = open(p1, encoding="utf-8").read()
+          old1 = ("    release {\n"
+                  "      isMinifyEnabled = true\n"
+                  "      proguardFiles(\"proguard-rules.pro\")\n"
+                  "    }")
+          new1 = ("    release {\n"
+                  "      isMinifyEnabled = false\n"
+                  "    }")
+          if s.count(old1) != 1:
+              raise SystemExit("[4k] daemon release-block anchor count=" + str(s.count(old1)))
+          open(p1, "w", encoding="utf-8").write(s.replace(old1, new1, 1))
+
+          # (2) libzygisk.so: force 4KB page alignment so csoloader anonymises it
+          p2 = "zygisk/src/main/cpp/CMakeLists.txt"
+          t = open(p2, encoding="utf-8").read()
+          old2 = "target_link_libraries(${PROJECT_NAME} native log)"
+          new2 = (old2 + "\n"
+                  "target_link_options(${PROJECT_NAME} PRIVATE "
+                  "\"-Wl,-z,max-page-size=0x1000\" \"-Wl,-z,common-page-size=0x1000\")")
+          if t.count(old2) != 1:
+              raise SystemExit("[4k] cmake target_link_libraries anchor count=" + str(t.count(old2)))
+          open(p2, "w", encoding="utf-8").write(t.replace(old2, new2, 1))
+
+          print("[4k] patched daemon minify-off + libzygisk 4KB page alignment")
+
+          PY
+          echo '--- changed files ---'
+          git diff --name-only
+          grep -n 'max-page-size' zygisk/src/main/cpp/CMakeLists.txt
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Configure Gradle properties
+        run: |
+          echo 'android.native.buildOutput=verbose' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.parallel=true' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8 -XX:+UseParallelGC' >> ~/.gradle/gradle.properties
+
+      - name: Setup ninja
+        uses: seanmiddleditch/gha-setup-ninja@v6
+        with:
+          version: 1.13.2
+
+      - name: Setup ccache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.ccache
+            ${{ github.workspace }}/.ccache
+          key: ${{ runner.os }}-vectorccache-7afa2b83a37c53403fb06b95045e5875344dd52c
+          restore-keys: |
+            ${{ runner.os }}-vectorccache-
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Remove Android's cmake
+        run: rm -rf $ANDROID_HOME/cmake
+
+      - name: Build with Gradle
+        run: ./gradlew zipAll
+
+      - name: Collect release + debug zips
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp zygisk/release/Vector-v*-Release.zip out/ 2>/dev/null || true
+          cp zygisk/release/Vector-v*-Debug.zip   out/ 2>/dev/null || true
+          ls -la out/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vector-release-4k
+          path: out/*
