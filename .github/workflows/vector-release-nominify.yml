@@ -1,0 +1,105 @@
+name: Vector RELEASE (no-minify daemon, stripped lib)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+      CCACHE_BASEDIR: "${{ github.workspace }}"
+    steps:
+      - name: Checkout JingMatrix/LSPosed (pinned, clean)
+        uses: actions/checkout@v7
+        with:
+          repository: JingMatrix/LSPosed
+          ref: 7afa2b83a37c53403fb06b95045e5875344dd52c
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Disable daemon R8 minify (keep native release/stripped)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          test -f daemon/build.gradle.kts
+          python3 - daemon/build.gradle.kts <<'PY'
+          import sys
+          PATH = sys.argv[1]
+          s = open(PATH, encoding="utf-8").read()
+          old = ("    release {\n"
+                 "      isMinifyEnabled = true\n"
+                 "      proguardFiles(\"proguard-rules.pro\")\n"
+                 "    }")
+          new = ("    release {\n"
+                 "      isMinifyEnabled = false\n"
+                 "    }")
+          n = s.count(old)
+          if n != 1:
+              raise SystemExit("[nominify] daemon release-block anchor count=" + str(n) + " (expected 1)")
+          s = s.replace(old, new, 1)
+          if "isMinifyEnabled = false" not in s:
+              raise SystemExit("[nominify] replacement missing")
+          open(PATH, "w", encoding="utf-8").write(s)
+          print("[nominify] daemon R8 minify disabled OK")
+
+          PY
+          echo '--- daemon buildTypes after patch ---'
+          grep -n -A2 'release {' daemon/build.gradle.kts | head -8
+          test "$(git diff --name-only)" = "daemon/build.gradle.kts"
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Configure Gradle properties
+        run: |
+          echo 'android.native.buildOutput=verbose' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.parallel=true' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8 -XX:+UseParallelGC' >> ~/.gradle/gradle.properties
+
+      - name: Setup ninja
+        uses: seanmiddleditch/gha-setup-ninja@v6
+        with:
+          version: 1.13.2
+
+      - name: Setup ccache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.ccache
+            ${{ github.workspace }}/.ccache
+          key: ${{ runner.os }}-vectorccache-7afa2b83a37c53403fb06b95045e5875344dd52c
+          restore-keys: |
+            ${{ runner.os }}-vectorccache-
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Remove Android's cmake
+        run: rm -rf $ANDROID_HOME/cmake
+
+      - name: Build with Gradle
+        run: ./gradlew zipAll
+
+      - name: Collect release + debug zips
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp zygisk/release/Vector-v*-Release.zip out/ 2>/dev/null || true
+          cp zygisk/release/Vector-v*-Debug.zip   out/ 2>/dev/null || true
+          ls -la out/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vector-release-nominify
+          path: out/*
