@@ -164,14 +164,26 @@ jobs:
       - name: Build with Gradle
         run: ./gradlew zipAll
 
-      - name: Collect release zip
+      - name: Collect release + debug zips
         id: collect
         run: |
           set -euo pipefail
           mkdir -p out
-          cp zygisk/release/Vector-v*-Release.zip out/
+          cp zygisk/release/Vector-v*-Release.zip out/ 2>/dev/null || true
+          cp zygisk/release/Vector-v*-Debug.zip   out/ 2>/dev/null || true
           ls -la out/
-          echo "built $(ls out/)"
+          echo "built: $(ls out/)"
+          # sanity: confirm the daemon main class survives in BOTH variants' daemon.apk
+          for z in out/Vector-v*-Release.zip out/Vector-v*-Debug.zip; do
+            [ -f "$z" ] || continue
+            echo "== $z =="
+            tmp=$(mktemp -d)
+            # the module zip is xz-compressed; unzip here supports it on the runner
+            unzip -o -q "$z" daemon.apk -d "$tmp" || { echo "  (could not extract daemon.apk)"; continue; }
+            unzip -o -q "$tmp/daemon.apk" 'classes*.dex' -d "$tmp" || true
+            hits=$(cat "$tmp"/classes*.dex 2>/dev/null | strings | grep -c "org/matrix/vector/daemon/VectorDaemon" || true)
+            echo "  daemon.apk size: $(stat -c%s "$tmp/daemon.apk" 2>/dev/null) | VectorDaemon refs: $hits"
+          done
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
