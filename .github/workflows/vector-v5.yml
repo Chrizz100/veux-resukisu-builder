@@ -1,0 +1,150 @@
+name: Vector RELEASE PairIP hook-bisect v5
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+      CCACHE_BASEDIR: "${{ github.workspace }}"
+    steps:
+      - name: Checkout JingMatrix/LSPosed (pinned, clean)
+        uses: actions/checkout@v7
+        with:
+          repository: JingMatrix/LSPosed
+          ref: 7afa2b83a37c53403fb06b95045e5875344dd52c
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Patch lsplant.cc (hook-bisect) + daemon minify
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          test -f external/lsplant/lsplant/src/main/jni/lsplant.cc
+          python3 - <<'PY'
+          import sys
+
+          # (1) daemon: disable R8 minify (VectorDaemon must load in Release)
+          p1 = "daemon/build.gradle.kts"
+          s = open(p1, encoding="utf-8").read()
+          o1 = ("    release {\n"
+                "      isMinifyEnabled = true\n"
+                "      proguardFiles(\"proguard-rules.pro\")\n"
+                "    }")
+          n1 = ("    release {\n"
+                "      isMinifyEnabled = false\n"
+                "    }")
+          if s.count(o1) != 1:
+              raise SystemExit("[v5] daemon anchor=" + str(s.count(o1)))
+          open(p1, "w", encoding="utf-8").write(s.replace(o1, n1, 1))
+
+          # (2) lsplant.cc: add <cstring> include
+          p2 = "external/lsplant/lsplant/src/main/jni/lsplant.cc"
+          t = open(p2, encoding="utf-8").read()
+
+          inc_o = "#include <unistd.h>\n\n#include <array>"
+          inc_n = "#include <unistd.h>\n#include <cstring>\n\n#include <array>"
+          if t.count(inc_o) != 1:
+              raise SystemExit("[v5] include anchor=" + str(t.count(inc_o)))
+          t = t.replace(inc_o, inc_n, 1)
+
+          # (3) lsplant.cc: gate the second hook block for Niantic
+          gate_o = ("    HookHandler::InitScope scope;\n"
+                    "\n"
+                    "    ArtMethod::InitHooks(handler);")
+          gate_n = ("    HookHandler::InitScope scope;\n"
+                    "\n"
+                    "    {\n"
+                    "        // PAIRIP COMPAT v5 (bisect): in Niantic processes, skip the second hook block\n"
+                    "        // (ArtMethod::InitHooks, Class, ClassLinker::InitHooks, Jit*, Instrumentation,\n"
+                    "        // JniIdManager) -- the hooks Vector's LSPlant adds over old LSPlant. The first\n"
+                    "        // block (symbol resolution + ArtMethod/ClassLinker core) stays intact so Hook()\n"
+                    "        // does not dereference uninitialised state.\n"
+                    "        char lsp_cl[256] = {0};\n"
+                    "        char lsp_cm[32] = {0};\n"
+                    "        int lsp_fd = open(\"/proc/self/cmdline\", O_RDONLY | O_CLOEXEC);\n"
+                    "        if (lsp_fd >= 0) { ssize_t rn = read(lsp_fd, lsp_cl, sizeof(lsp_cl) - 1); close(lsp_fd); (void) rn; }\n"
+                    "        int lsp_fd2 = open(\"/proc/self/comm\", O_RDONLY | O_CLOEXEC);\n"
+                    "        if (lsp_fd2 >= 0) { ssize_t rn2 = read(lsp_fd2, lsp_cm, sizeof(lsp_cm) - 1); close(lsp_fd2); (void) rn2; }\n"
+                    "        if (strstr(lsp_cl, \"ingress\") || strstr(lsp_cl, \"pokemongo\") ||\n"
+                    "            strstr(lsp_cm, \"ingress\") || strstr(lsp_cm, \"pokemongo\")) {\n"
+                    "            __android_log_print(ANDROID_LOG_ERROR, \"PAIRIP5\",\n"
+                    "                                \"InitNative: skip 2nd hook block cmd=%s comm=%s\", lsp_cl, lsp_cm);\n"
+                    "            return true;\n"
+                    "        }\n"
+                    "    }\n"
+                    "\n"
+                    "    ArtMethod::InitHooks(handler);")
+          if t.count(gate_o) != 1:
+              raise SystemExit("[v5] gate anchor=" + str(t.count(gate_o)))
+          t = t.replace(gate_o, gate_n, 1)
+          open(p2, "w", encoding="utf-8").write(t)
+
+          # sanity
+          for needle in ("PAIRIP5", "lsp_cl", "skip 2nd hook block", "#include <cstring>"):
+              if needle not in t:
+                  raise SystemExit("[v5] missing after patch: " + needle)
+          print("[v5] patched daemon minify + lsplant.cc hook-bisect gate")
+
+          PY
+          echo '--- changed ---'
+          git -C external/lsplant status --porcelain || true
+          grep -c PAIRIP5 external/lsplant/lsplant/src/main/jni/lsplant.cc
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Configure Gradle properties
+        run: |
+          echo 'android.native.buildOutput=verbose' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.parallel=true' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8 -XX:+UseParallelGC' >> ~/.gradle/gradle.properties
+
+      - name: Setup ninja
+        uses: seanmiddleditch/gha-setup-ninja@v6
+        with:
+          version: 1.13.2
+
+      - name: Setup ccache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.ccache
+            ${{ github.workspace }}/.ccache
+          key: ${{ runner.os }}-vectorccache-7afa2b83a37c53403fb06b95045e5875344dd52c
+          restore-keys: |
+            ${{ runner.os }}-vectorccache-
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Remove Android's cmake
+        run: rm -rf $ANDROID_HOME/cmake
+
+      - name: Build with Gradle
+        run: ./gradlew zipAll
+
+      - name: Collect release + debug zips
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp zygisk/release/Vector-v*-Release.zip out/ 2>/dev/null || true
+          cp zygisk/release/Vector-v*-Debug.zip   out/ 2>/dev/null || true
+          ls -la out/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vector-hookbisect-v5
+          path: out/*
