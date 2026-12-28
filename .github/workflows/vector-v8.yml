@@ -1,0 +1,198 @@
+name: Vector RELEASE PairIP v8 match-irena
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+      CCACHE_BASEDIR: "${{ github.workspace }}"
+    steps:
+      - name: Checkout JingMatrix/LSPosed (pinned, clean)
+        uses: actions/checkout@v7
+        with:
+          repository: JingMatrix/LSPosed
+          ref: 7afa2b83a37c53403fb06b95045e5875344dd52c
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Patch (Jit-skip + RegisterNative-skip) + daemon minify
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          test -f external/lsplant/lsplant/src/main/jni/lsplant.cc
+          test -f external/lsplant/lsplant/src/main/jni/art/runtime/class_linker.cxx
+          python3 - <<'PY'
+          import sys
+
+          # (1) daemon: disable R8 minify
+          p1 = "daemon/build.gradle.kts"
+          s = open(p1, encoding="utf-8").read()
+          o1 = ("    release {\n"
+                "      isMinifyEnabled = true\n"
+                "      proguardFiles(\"proguard-rules.pro\")\n"
+                "    }")
+          n1 = ("    release {\n"
+                "      isMinifyEnabled = false\n"
+                "    }")
+          if s.count(o1) != 1:
+              raise SystemExit("[v8] daemon anchor=" + str(s.count(o1)))
+          open(p1, "w", encoding="utf-8").write(s.replace(o1, n1, 1))
+
+          # (2) lsplant.cc: add <cstring>, skip JitCodeCache::Init + Jit::Init for Niantic
+          p2 = "external/lsplant/lsplant/src/main/jni/lsplant.cc"
+          t = open(p2, encoding="utf-8").read()
+          inc_o = "#include <unistd.h>\n\n#include <array>"
+          inc_n = "#include <unistd.h>\n#include <cstring>\n\n#include <array>"
+          if t.count(inc_o) != 1:
+              raise SystemExit("[v8] lsplant include anchor=" + str(t.count(inc_o)))
+          t = t.replace(inc_o, inc_n, 1)
+
+          jit_o = ("    if (!JitCodeCache::Init(handler)) {\n"
+                   "        LOGE(\"Failed to init jit code cache\");\n"
+                   "        return false;\n"
+                   "    }\n"
+                   "    if (!Jit::Init(handler)) {\n"
+                   "        LOGE(\"Failed to init jit\");\n"
+                   "        return false;\n"
+                   "    }")
+          jit_n = ("    {\n"
+                   "        static int lsp_pairip = -1;\n"
+                   "        if (lsp_pairip < 0) {\n"
+                   "            char cm[32] = {0};\n"
+                   "            int fd = open(\"/proc/self/comm\", O_RDONLY | O_CLOEXEC);\n"
+                   "            if (fd >= 0) { ssize_t r = read(fd, cm, sizeof(cm) - 1); close(fd); (void) r; }\n"
+                   "            lsp_pairip = (strstr(cm, \"ingress\") || strstr(cm, \"pokemongo\")) ? 1 : 0;\n"
+                   "            if (lsp_pairip)\n"
+                   "                __android_log_print(ANDROID_LOG_ERROR, \"PAIRIP8\", \"skip Jit hooks for %s\", cm);\n"
+                   "        }\n"
+                   "        if (!lsp_pairip) {\n"
+                   "            if (!JitCodeCache::Init(handler)) {\n"
+                   "                LOGE(\"Failed to init jit code cache\");\n"
+                   "                return false;\n"
+                   "            }\n"
+                   "            if (!Jit::Init(handler)) {\n"
+                   "                LOGE(\"Failed to init jit\");\n"
+                   "                return false;\n"
+                   "            }\n"
+                   "        }\n"
+                   "    }")
+          if t.count(jit_o) != 1:
+              raise SystemExit("[v8] jit anchor=" + str(t.count(jit_o)))
+          t = t.replace(jit_o, jit_n, 1)
+          open(p2, "w", encoding="utf-8").write(t)
+
+          # (3) class_linker.cxx: add includes + skip RegisterNative/UnregisterNative for Niantic
+          p3 = "external/lsplant/lsplant/src/main/jni/art/runtime/class_linker.cxx"
+          c = open(p3, encoding="utf-8").read()
+          cinc_o = "module;\n\n#include <sys/types.h>\n\n#include \"logging.hpp\""
+          cinc_n = ("module;\n\n#include <sys/types.h>\n#include <fcntl.h>\n#include <unistd.h>\n"
+                    "#include <cstring>\n#include <android/log.h>\n\n#include \"logging.hpp\"")
+          if c.count(cinc_o) != 1:
+              raise SystemExit("[v8] cl include anchor=" + str(c.count(cinc_o)))
+          c = c.replace(cinc_o, cinc_n, 1)
+
+          rn_o = ("        auto register_native_hooked = sdk_int >= kSdkOreo && sdk_int < kSdkPie\n"
+                  "                                          ? handler(RegisterNativeFastWithReturn_)\n"
+                  "                                          : handler(RegisterNativeClassLinker_, RegisterNative_,\n"
+                  "                                                    RegisterNativeFast_, RegisterNativeThread_);\n"
+                  "        if (!register_native_hooked ||\n"
+                  "            !handler(UnregisterNativeClassLinker_, UnregisterNative_,\n"
+                  "                     UnregisterNativeThread_)) {\n"
+                  "            return false;\n"
+                  "        }")
+          rn_n = ("        // PAIRIP COMPAT v8: RegisterNative/UnregisterNative ClassLinker hooks dirty libart\n"
+                  "        // .text at 0x424/0x6fe; PairIP detects that. Irena's old LSPlant does not install\n"
+                  "        // them on modern ART. Skip them in Niantic processes (spoofer hooks Java methods,\n"
+                  "        // not native, so this is safe). MarkVisiblyInitialized below stays installed.\n"
+                  "        static int lsp_pairip = -1;\n"
+                  "        if (lsp_pairip < 0) {\n"
+                  "            char cm[32] = {0};\n"
+                  "            int fd = open(\"/proc/self/comm\", O_RDONLY | O_CLOEXEC);\n"
+                  "            if (fd >= 0) { ssize_t r = read(fd, cm, sizeof(cm) - 1); close(fd); (void) r; }\n"
+                  "            lsp_pairip = (strstr(cm, \"ingress\") || strstr(cm, \"pokemongo\")) ? 1 : 0;\n"
+                  "            if (lsp_pairip)\n"
+                  "                __android_log_print(ANDROID_LOG_ERROR, \"PAIRIP8\", \"skip RegisterNative hooks for %s\", cm);\n"
+                  "        }\n"
+                  "        if (!lsp_pairip) {\n"
+                  "            auto register_native_hooked = sdk_int >= kSdkOreo && sdk_int < kSdkPie\n"
+                  "                                              ? handler(RegisterNativeFastWithReturn_)\n"
+                  "                                              : handler(RegisterNativeClassLinker_, RegisterNative_,\n"
+                  "                                                        RegisterNativeFast_, RegisterNativeThread_);\n"
+                  "            if (!register_native_hooked ||\n"
+                  "                !handler(UnregisterNativeClassLinker_, UnregisterNative_,\n"
+                  "                         UnregisterNativeThread_)) {\n"
+                  "                return false;\n"
+                  "            }\n"
+                  "        }")
+          if c.count(rn_o) != 1:
+              raise SystemExit("[v8] cl register_native anchor=" + str(c.count(rn_o)))
+          c = c.replace(rn_o, rn_n, 1)
+          open(p3, "w", encoding="utf-8").write(c)
+
+          for needle in ("PAIRIP8", "skip RegisterNative hooks", "skip Jit hooks"):
+              if needle not in (t + c):
+                  raise SystemExit("[v8] missing: " + needle)
+          print("[v8] patched daemon + lsplant Jit-skip + class_linker RegisterNative-skip")
+
+          PY
+          echo '--- changed ---'
+          grep -c PAIRIP8 external/lsplant/lsplant/src/main/jni/lsplant.cc external/lsplant/lsplant/src/main/jni/art/runtime/class_linker.cxx
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Configure Gradle properties
+        run: |
+          echo 'android.native.buildOutput=verbose' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.parallel=true' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8 -XX:+UseParallelGC' >> ~/.gradle/gradle.properties
+
+      - name: Setup ninja
+        uses: seanmiddleditch/gha-setup-ninja@v6
+        with:
+          version: 1.13.2
+
+      - name: Setup ccache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.ccache
+            ${{ github.workspace }}/.ccache
+          key: ${{ runner.os }}-vectorccache-7afa2b83a37c53403fb06b95045e5875344dd52c
+          restore-keys: |
+            ${{ runner.os }}-vectorccache-
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Remove Android's cmake
+        run: rm -rf $ANDROID_HOME/cmake
+
+      - name: Build with Gradle
+        run: ./gradlew zipAll
+
+      - name: Collect release + debug zips
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp zygisk/release/Vector-v*-Release.zip out/ 2>/dev/null || true
+          cp zygisk/release/Vector-v*-Debug.zip   out/ 2>/dev/null || true
+          ls -la out/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vector-v8-match-irena
+          path: out/*
